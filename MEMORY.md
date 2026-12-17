@@ -1,31 +1,28 @@
 # Project Memory — `ai-tab-refiner`
 
-*Last updated: 2026-12-14*
+*Last updated: 2026-12-16*
 
 ## Core Thesis (Proven End-to-End)
 Isolating instrument stems **before** AI transcription (anchored with `-6 dB` drums so every stem locks to the same tempo/bar grid), then merging, condensing to 2 playable guitars, applying audio-grounded refinement, auto-selecting the highest-accuracy source per track, and optimizing fretboard ergonomics produces full-band Guitar Pro 8 tabs dramatically more accurate than raw full-mix AI exports—even for complex progressive/jam-band tracks with zero existing tabs anywhere on the internet.
 
 ## Proven Song Benchmarks
 ### 1. Aqueous — *Triangle* (`ZHXq7d8Jlts`, `364` bars, `145/170/190/140 BPM`, 5 tracks)
-- **Output:** `workspace/Aqueous-Triangle-12-13-2026-moises-assembled.gp` (`alphaTab OK`, `0` tuning/MIDI errors, `0` tie errors, `0` multi-string-skip chords).
-- **Gains vs. Full-Mix Original:**
-  - Combined Guitar (`T0+T1` vs. Demucs `guitar.wav`): flagged bars dropped **`6 -> 1`** (`337/364` strong).
-  - Pure Moises Lead (`lead.wav`): Jaccard `0.639 -> 0.736`, CQT `0.758 -> 0.855`, empty bars **`44 -> 1`**.
-  - Pure Moises Rhythm (`rhythm.wav`): Jaccard `0.512 -> 0.631`, CQT `0.711 -> 0.827`, flagged **`47 -> 2`**, recovered ~1,300 missing chord notes (including full 5-string B7 chords at Bars 77–78 / 85–86) + both twin-guitar harmony sections (Bars 159–190 & 269–281).
-  - Pure Moises Bass (`bass.wav`): half-time (`221 -> 364` bars) regridded with cross-barline sustain ties; Jaccard `0.676 -> 0.742`, CQT `0.878 -> 0.880`, flagged **`6 -> 1`**.
-  - Preserved original `4h5` / `4p2` / `5p4` intro articulations while eliminating Bar 4's fake open Low-E glitch.
+- **Output:** `workspace/Aqueous-Triangle-12-13-2026-moises-assembled.gp` (`alphaTab OK`, `0` tuning/MIDI errors, `0` tie errors, `0` open-bends / multi-string-skip chords, `1,486/6,767` fretted notes relocated across Tracks `[0, 1, 2]`).
+- **Automated Best-Source Selection & Recovery (Regenerated on 2026-12-16 Engine):**
+  - **Guitars (`T0+T1`): Kept Moises Stems** (`0.761` vs. Master `0.708` under onset-collapse-aware scoring); condensed `30` bars into Lead and `45` bars into Rhythm (`16` master articulation bars preserved, including `4h5` / `4p2` / `5p4` intro while eliminating Bar 4's fake open Low-E glitch); recovered `10` Lead bars (`[134, 277, 279, 307–311, 313, 314]`) and `3` Rhythm bars (`[69, 237, 238]`) from Master, plus `2` surgical Lead audio fixes (`0` false bends).
+  - **Bass (`T2`): Kept Moises Stem** (`0.851` vs. Master `0.826`; half-time `221 -> 364` bars regridded with cross-barline sustain ties + `1` audio fix).
 
 ### 2. Aqueous — *Mosquito Valley Part I* (`jaBEOwTN5fQ`, `82` bars, `93 BPM`, 4 tracks)
-- **Output:** `workspace/Aqueous-Mosquito-Valley-Part-I-moises-assembled.gp` (`alphaTab OK`, `0` tuning/MIDI errors, `0` tie errors, `0` multi-skip/inverted chords).
-- **Automated Best-Source Selection (`--select-best`):**
-  - Guitars (`T0+T1`): **Kept Moises Stems** (`0.838` vs. Master `0.716`); Solo Lead Jaccard `0.628 -> 0.785`, CQT `0.685 -> 0.850`, empty bars **`19 -> 2`**; Combined Guitars vs `rhythm.wav` `73/82 -> 78/82` strong (`0` empty).
-  - Bass (`T2`): **Kept Master** (`0.888` vs. Stem `0.858` — `80/82` strong, `0` flags), then fretboard-optimized.
+- **Output:** `workspace/Aqueous-Mosquito-Valley-Part-I-moises-assembled.gp` (`alphaTab OK`, `0` tuning/MIDI errors, `0` tie errors, `0` open-bends / multi-skip / inverted chords, genuinely `93 BPM` so `auto_unhalve_halftime_grid` leaves bar grid untouched; `819/2,236` fretted notes relocated across Tracks `[0, 1, 2]`).
+- **Automated Best-Source Selection & Recovery (Regenerated on 2026-12-16 Engine):**
+  - **Guitars (`T0+T1`): Kept Moises Stems** (`0.834` vs. Master `0.692`); folded `29` bars into Lead and `6` bars into Rhythm, plus recovered `1` Lead bar (`[71]`) and `10` Rhythm bars (`[38, 47–54, 56]`) from Master (`0` false audio fixes).
+  - **Bass (`T2`): Kept Master** (`0.885` vs. Stem `0.863` — `80/82` strong, `0` flags), then fretboard-optimized.
 
 ### 3. Goose — *Madhuvan* (`ZU6Lg8cgXY0`, `416` bars, `160 BPM`, 8 tracks incl. Piano Upper/Lower & Synth)
-- **Output:** `workspace/Goose-Madhuvan-12-14-2026-moises-assembled.gp` (`alphaTab OK`, 100% byte-identical companion ZIP files, `0` tuning/MIDI errors, `0` tie errors, `0` wide/open-bend chords, `1,464/5,859` fretted notes relocated across Tracks `[0, 1, 2]`).
-- **Automated Best-Source Selection (`--select-best`):**
-  - Guitars (`T0+T1`): **Kept Moises Stems** (`0.805` vs. Master `0.728`); Solo Lead vs `lead.wav` score `0.681 -> 0.809` (Jaccard `0.644 -> 0.802`, `silent_audio_active_tab` **`30 -> 1`**); Solo Rhythm vs `rhythm.wav` score `0.603 -> 0.803` (Jaccard `0.558 -> 0.722`, `empty_tab_active_audio` **`88 -> 0`**, total flagged **`97 -> 17`**); condensed `lead.gp`'s secondary guitar layer (8 bars folded into Lead, Piano/Synth stem bleed filtered out cleanly).
-  - Bass (`T2`): **Kept Moises Stem** (`0.872` vs. Master `0.859`, Jaccard `0.822 -> 0.834`, flagged **`12 -> 6`**, `silent_audio_active_tab` **`3 -> 0`**).
+- **Output:** `workspace/Goose-Madhuvan-12-14-2026-moises-assembled.gp` (`alphaTab OK`, 100% byte-identical companion ZIP files, `0` tuning/MIDI errors, `0` tie errors, `0` wide/open-bend/muddy-claw chords, `1,424/6,116` fretted notes relocated across Tracks `[0, 1, 2]`).
+- **Automated Best-Source Selection & Recovery (Regenerated on 2026-12-16 Engine):**
+  - **Guitars (`T0+T1`): Kept Moises Stems** (`0.798` vs. Master `0.712`); condensed `6` bars from `lead.gp`'s secondary layer into Lead while blocking `2` silent-Lead bars (`lead.wav < -30 dB`); recovered `2` Lead bars (`[292, 385]`) and `20` degraded/mismatch Rhythm bars from Master, plus `3` surgical Lead audio fixes (`0` Rhythm/Bass false fixes).
+  - **Bass (`T2`): Kept Moises Stem** (`0.871` vs. Master `0.857`, `1` dropout bar `[410]` recovered from Master).
 - **Guardrails Hardened During QA:**
   - Fixed `TrackInfo.is_fretted` (`gp_io.py`) to exclude GP8 camelCase keyboard/synth types (`acousticPiano`, `electricPiano`, `electricOrgan`, `leadSynthesizer`) so Piano/Organ/Synth tracks are never mistaken for guitars or fretboard-optimized.
   - Added legato exclusion + ascending-step next-note onset-bleed guard to `bend_insertion` (`refine.py`), eliminating 22 false bends on ascending lead runs (`E5 -> F#5`, `D4 -> E4`) and leaving 8 surgical Lead fixes (7 bends + 1 pitch fix).
@@ -63,6 +60,7 @@ Isolating instrument stems **before** AI transcription (anchored with `-6 dB` dr
 
 ## User Preferences
 - **Always choose the highest-accuracy output automatically** (build accuracy selection directly into decisioning logic rather than asking the user to manually triage noisy flag lists).
+- **Always keep `workspace/*-assembled.gp` tabs regenerated on the latest engine:** Whenever engine logic (`fretboard.py`, `merge.py`, `refine.py`, `gp_io.py`, `cli.py`) improves, proactively regenerate every assembled tab on disk right away and remove obsolete intermediate builds—never leave stale copies around, never ask the user to run `assemble`, and never put tab regeneration on a backlog.
 - **Minimal track clutter:** Prefer clean 2-guitar band layouts (`Lead`, `Rhythm`, `Bass`, `Drums`, `Vocals`) over fragmented Songsterr split tracks.
 - **Be 100% candid:** Report real trade-offs and acoustic metrics directly—no hype.
 

@@ -48,5 +48,6 @@
 
 ## Workflow & Triage Rules
 - **Direct implementation:** Handle environment setup, dependency installation, code, tests, and verification directly without asking the user to run manual setup commands unless a system-level install requires approval.
+- **Always keep `workspace/` tabs on the latest engine automatically:** Whenever `fretboard.py`, `merge.py`, `refine.py`, `gp_io.py`, or `cli.py` assembly logic improves, proactively regenerate all existing `workspace/*-assembled.gp` tabs right away — never leave stale tab builds on disk, never put "re-run assemble" on a backlog, and never ask permission to upgrade existing outputs.
 - **Update `GEMINI.md` and `MEMORY.md` proactively:** Whenever a new project convention, schema quirk, benchmark milestone, or workflow rule is established, update `GEMINI.md` and `MEMORY.md` directly.
 - **Fast, proportional troubleshooting:** Run targeted checks on the exact reported inputs first; avoid combinatorial sweeps or silent multi-minute loops without concise progress updates.
