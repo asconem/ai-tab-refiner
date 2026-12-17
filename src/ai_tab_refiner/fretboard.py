@@ -41,6 +41,7 @@ class FretboardWeights:
     chord_close_dyad_skip_weight: float = 2.8
     chord_multi_gap_weight: float = 4.5
     chord_inverted_reach_weight: float = 2.0
+    chord_high_wound_weight: float = 2.6
     chord_string_set_change_weight: float = 1.6
     chord_open_bonus_scale: float = 0.0
     arpeggio_chord_grip_bonus: float = 2.8
@@ -246,13 +247,31 @@ def _emission_cost(
                 cost += weights.chord_close_dyad_skip_weight * max_internal_gap
 
         # Penalize backwards/inverted wide reaches (higher fret on a lower string across >=2 strings,
-        # e.g. Low E fret 4 + G string fret 1)
+        # e.g. Low E fret 4 + G string fret 1, or E:13/A:12/D:10/G:10), while exempting standard
+        # compact upper-string F-shape major triads (D-G-B-e like x-x-7-6-5-5 where span <= 2).
         by_string = sorted((s, f) for s, f in voicing if f > 0)
-        for k in range(len(by_string) - 1):
-            s_lo, f_lo = by_string[k]
-            s_hi, f_hi = by_string[k + 1]
-            if (s_hi - s_lo) >= 2 and (f_lo - f_hi) >= 2:
-                cost += weights.chord_inverted_reach_weight * ((f_lo - f_hi) - 1)
+        for i_lo in range(len(by_string)):
+            s_lo, f_lo = by_string[i_lo]
+            for i_hi in range(i_lo + 1, len(by_string)):
+                s_hi, f_hi = by_string[i_hi]
+                if (s_hi - s_lo) >= 2 and (f_lo - f_hi) >= 2:
+                    is_upper_f_shape = (s_lo >= 2) and (span <= 2) and ((f_lo - f_hi) == 2)
+                    if not is_upper_f_shape:
+                        cost += weights.chord_inverted_reach_weight * ((f_lo - f_hi) - 1)
+
+        # Penalize muddy high-fret 3+ note chords on thick wound low strings (Low E / A at fret >= 10,
+        # especially backwards inversions like E:13/A:12/D:10/G:10 or A:12/D:10/G:10 where the wound
+        # bass string sits higher up the neck than the upper strings instead of a normal barre root).
+        if len(non_open) >= 3:
+            min_f = min(non_open)
+            for s_idx, f_val in by_string:
+                if s_idx <= 1 and f_val >= 10:
+                    if f_val > min_f:
+                        cost += weights.chord_high_wound_weight * (f_val - 8)
+                    elif f_val >= 11:
+                        cost += 0.5 * weights.chord_high_wound_weight * (f_val - 10)
+                elif s_idx == 2 and f_val >= 12 and f_val > min_f:
+                    cost += 0.5 * weights.chord_high_wound_weight * (f_val - 11)
 
     open_count = sum(1 for _, f in voicing if f == 0)
     if open_count > 0:
@@ -335,21 +354,23 @@ def _transition_cost(
         else:
             cost += rest_factor * 0.25 * weights.shift_weight * a_cur
 
-    # 3. String-skip penalty on adjacent single-note scalar lines
-    if rest_quarters == 0.0 and len(prev_voicing) == 1 and len(cur_voicing) == 1:
+    # 3. String-skip penalty on adjacent single-note lines (including staccato 16th-rest lines)
+    if rest_quarters <= 0.25 and len(prev_voicing) == 1 and len(cur_voicing) == 1:
         s_prev, f_prev = prev_voicing[0]
         s_cur, f_cur = cur_voicing[0]
         if (s_prev, f_prev) != (s_cur, f_cur):
             string_skip = max(0, abs(s_cur - s_prev) - 1)
-            cost += weights.string_skip_weight * string_skip
+            skip_scale = 1.0 if rest_quarters == 0.0 else 0.75
+            cost += skip_scale * weights.string_skip_weight * string_skip
 
         # 4. Keep hammer-ons, pull-offs, and legato/shift slides on the same string
-        p_note = prev_notes[0]
-        c_note = cur_notes[0]
-        is_hopo = p_note.hopo_origin and c_note.hopo_destination
-        is_connected_slide = p_note.slide_flags is not None and bool(p_note.slide_flags & 0b11)
-        if (is_hopo or is_connected_slide) and s_cur != s_prev:
-            cost += weights.hopo_slide_string_change_penalty
+        if rest_quarters == 0.0:
+            p_note = prev_notes[0]
+            c_note = cur_notes[0]
+            is_hopo = p_note.hopo_origin and c_note.hopo_destination
+            is_connected_slide = p_note.slide_flags is not None and bool(p_note.slide_flags & 0b11)
+            if (is_hopo or is_connected_slide) and s_cur != s_prev:
+                cost += weights.hopo_slide_string_change_penalty
 
     # 5. String-set & movable-shape continuity across consecutive chords/dyads (e.g. sliding octaves/power chords)
     if rest_quarters < 2.0 and len(prev_voicing) > 1 and len(cur_voicing) > 1:

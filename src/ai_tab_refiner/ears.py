@@ -90,6 +90,8 @@ class BarAudit:
     chroma_sim: float | None = None
     guitar_db: float | None = None
     bleed_filtered_pcs: list[str] = field(default_factory=list)
+    tab_attack_count: int = 0
+    audio_attack_count: int = 0
 
     @property
     def is_flagged(self) -> bool:
@@ -699,6 +701,25 @@ def compare_tab_and_audio_bars(
             else {}
         )
 
+        tab_attacks = len(
+            {
+                (n.voice_slot, n.beat_index_in_voice)
+                for n in tab_notes
+                if not n.muted and not n.tie_destination
+            }
+        )
+        onset_ts = sorted(
+            an.start_sec
+            for an in bar_audio
+            if an.confidence >= 0.42 and (win.start_sec - 0.04) <= an.start_sec <= (win.end_sec - 0.02)
+        )
+        audio_attacks = 0
+        last_onset_t = -99.0
+        for ots in onset_ts:
+            if (ots - last_onset_t) > 0.07:
+                audio_attacks += 1
+                last_onset_t = ots
+
         audits.append(
             BarAudit(
                 bar_index=win.bar_index,
@@ -718,6 +739,8 @@ def compare_tab_and_audio_bars(
                 chroma_sim=chroma_sim,
                 guitar_db=guitar_db,
                 bleed_filtered_pcs=[_PITCH_CLASS_NAMES[p] for p in bleed_filtered],
+                tab_attack_count=tab_attacks,
+                audio_attack_count=audio_attacks,
             )
         )
     return audits

@@ -1360,3 +1360,141 @@ class TestMoisesStemPrepAndMerge:
         assert bar_skip not in final_active
         assert stem_doc.verify_tuning_midi_invariance(0) == []
         assert stem_doc.verify_tie_consistency(0) == []
+
+    def test_high_wound_claw_chord_relocates_while_preserving_upper_f_shape_triad(self) -> None:
+        from ai_tab_refiner.fretboard import FretboardWeights, _optimize_voice_beats
+        from ai_tab_refiner.gp_io import BeatRecord
+
+        tuning = [40, 45, 50, 55, 59, 64]
+
+        def mk_chord(idx: int, sfs_midis: list[tuple[int, int, int]]) -> BeatRecord:
+            notes = [
+                NoteRecord(
+                    occurrence_key=(0, 0, idx, ni),
+                    note_id=idx * 10 + ni,
+                    beat_id=idx,
+                    bar_id=0,
+                    voice_id=0,
+                    bar_index=0,
+                    voice_slot=0,
+                    beat_index_in_voice=idx,
+                    note_index_in_beat=ni,
+                    string_idx=s,
+                    fret=f,
+                    midi=m,
+                )
+                for ni, (s, f, m) in enumerate(sfs_midis)
+            ]
+            return BeatRecord(
+                beat_id=idx,
+                bar_id=0,
+                voice_id=0,
+                bar_index=0,
+                voice_slot=0,
+                beat_index_in_voice=idx,
+                duration_quarters=0.5,
+                rhythm_ref=0,
+                dynamic="F",
+                notes=notes,
+            )
+
+        # Even right after a 12th-fret triad (G:13, B:12, e:12 = G#4, B4, E5), an F major chord
+        # (F3=53, A3=57, C4=60, F4=65) must NEVER be voiced as the muddy backwards wound-string
+        # claw E:13 / A:12 / D:10 / G:10! Meanwhile a standard upper-string F-shape A major triad
+        # (D:7=A3, G:6=C#4, B:5=E4, e:5=A4) must remain untouched.
+        beats = [
+            mk_chord(0, [(3, 13, 68), (4, 12, 71), (5, 12, 76)]),
+            mk_chord(1, [(0, 13, 53), (1, 12, 57), (2, 10, 60), (3, 10, 65)]),
+            mk_chord(2, [(2, 7, 57), (3, 6, 61), (4, 5, 64), (5, 5, 69)]),
+        ]
+        assign, _, _ = _optimize_voice_beats(
+            beats, tuning=tuning, capo=0, max_fret=22, max_span=4, weights=FretboardWeights()
+        )
+        f_voicing = sorted(assign[1][2])
+        a_voicing = sorted(assign[2][2])
+        assert f_voicing != [(0, 13), (1, 12), (2, 10), (3, 10)], f"Kept muddy claw chord: {f_voicing}"
+        assert all(not (s <= 1 and f >= 10) for s, f in f_voicing), f"Kept high wound bass string: {f_voicing}"
+        assert a_voicing == [(2, 7), (3, 6), (4, 5), (5, 5)], f"Altered valid F-shape A major triad: {a_voicing}"
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_recover_degraded_onset_collapse_and_pitch_mismatch_bars_and_score_penalty(self) -> None:
+        from ai_tab_refiner.ears import AuditReport, BarAudit
+        from ai_tab_refiner.merge import recover_empty_bars_from_master, score_audit_report
+
+        master_doc = GPDocument.load(WORKSPACE_GP)
+        stem_doc = GPDocument.load(WORKSPACE_GP)
+        active_bars = sorted({n.bar_index for n in master_doc.get_track_notes(0) if not n.muted})
+        assert len(active_bars) >= 3
+        b_collapse, b_mismatch, b_clean = active_bars[0], active_bars[1], active_bars[2]
+
+        # Delete all notes in b_collapse and b_mismatch except the first note so stem_doc is active (non-empty)
+        to_del = []
+        for bi in (b_collapse, b_mismatch):
+            b_notes = [n for n in stem_doc.get_track_notes(0) if n.bar_index == bi]
+            if len(b_notes) > 1:
+                to_del.extend(n.occurrence_key for n in b_notes[1:])
+        if to_del:
+            stem_doc.apply_note_deletions(to_del, 0)
+
+        stem_audits: list[BarAudit] = []
+        master_audits: list[BarAudit] = []
+        for bi in range(master_doc.num_bars):
+            if bi == b_collapse:
+                stem_audits.append(
+                    BarAudit(
+                        bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                        tab_note_count=2, audio_note_count=8, tab_pitch_classes=["D", "F"],
+                        audio_pitch_classes=["D", "F", "A"], jaccard=0.50, flags=[],
+                        chroma_sim=0.90, guitar_db=-3.0, tab_attack_count=2, audio_attack_count=8,
+                    )
+                )
+                master_audits.append(
+                    BarAudit(
+                        bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                        tab_note_count=8, audio_note_count=8, tab_pitch_classes=["D", "F", "A"],
+                        audio_pitch_classes=["D", "F", "A"], jaccard=0.80, flags=[],
+                        chroma_sim=0.88, guitar_db=-3.0, tab_attack_count=8, audio_attack_count=8,
+                    )
+                )
+            elif bi == b_mismatch:
+                stem_audits.append(
+                    BarAudit(
+                        bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                        tab_note_count=8, audio_note_count=8, tab_pitch_classes=["C", "A"],
+                        audio_pitch_classes=["C", "F", "A"], jaccard=0.67, flags=["pitch_mismatch"],
+                        chroma_sim=0.54, guitar_db=-3.0, tab_attack_count=8, audio_attack_count=8,
+                    )
+                )
+                master_audits.append(
+                    BarAudit(
+                        bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                        tab_note_count=8, audio_note_count=8, tab_pitch_classes=["F", "A"],
+                        audio_pitch_classes=["C", "F", "A"], jaccard=0.67, flags=[],
+                        chroma_sim=0.86, guitar_db=-3.0, tab_attack_count=8, audio_attack_count=8,
+                    )
+                )
+            else:
+                ba = BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=4, audio_note_count=4, tab_pitch_classes=["E"],
+                    audio_pitch_classes=["E"], jaccard=0.90, flags=[],
+                    chroma_sim=0.92, guitar_db=-4.0, tab_attack_count=4, audio_attack_count=4,
+                )
+                stem_audits.append(ba)
+                master_audits.append(ba)
+
+        rep_s = AuditReport(
+            gp_file="s.gp", audio_file="s.wav", track_idx=0, track_indices=[0],
+            track_name="Lead", track_names=["Lead"], youtube_video_id=None, sync_source="sync",
+            num_bars=master_doc.num_bars, mean_jaccard=0.85, flagged_count=1, bars=stem_audits,
+        )
+        rep_m = AuditReport(
+            gp_file="m.gp", audio_file="s.wav", track_idx=0, track_indices=[0],
+            track_name="Lead", track_names=["Lead"], youtube_video_id=None, sync_source="sync",
+            num_bars=master_doc.num_bars, mean_jaccard=0.88, flagged_count=0, bars=master_audits,
+        )
+        assert score_audit_report(rep_m) > score_audit_report(rep_s)
+        rec = recover_empty_bars_from_master(stem_doc, 0, master_doc, 0, rep_s, rep_m)
+        assert rec == sorted([b_collapse, b_mismatch])
+        assert stem_doc.verify_tuning_midi_invariance(0) == []
+        assert stem_doc.verify_tie_consistency(0) == []

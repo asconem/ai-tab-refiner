@@ -919,33 +919,76 @@ def assemble(
             master_gp, resolved_audio, songsterr_runner, cache_dir=cache_dir
         )
 
-    all_guitar_targets = [
-        idx for p in ("lead", "rhythm") for idx in targets_by_part.get(p, [])
-    ]
-
-    # Recover stem dropout bars (e.g. Songsterr ending cutoffs or brief stem gaps) from Master GP
-    # whenever the solo stem WAV confirms Master is strongly accurate, BEFORE Basic Pitch bar fills.
-    recovery_summaries: list[str] = []
     orig_track_count = len(master_doc_preview.list_tracks())
-    if solo_wav_by_part and merged_doc.num_bars == master_doc_preview.num_bars:
-        extra_covered_bars: set[int] = set()
-        for ex_idx in extra_guitar_targets:
-            extra_covered_bars.update(
-                n.bar_index for n in merged_doc.get_track_notes(ex_idx) if not n.muted
+
+    # 1. Smart 2-guitar condensation FIRST (audio-aware so split Rhythm layers are never dumped
+    # onto silent Lead bars, and consuming extra temporary tracks cleanly).
+    condense_summary = ""
+    final_lead_idx: Optional[int] = None
+    final_rhy_idx: Optional[int] = None
+    folded_lead_bars: set[int] = set()
+    folded_rhy_bars: set[int] = set()
+    if condense_guitars:
+        lead_targets = targets_by_part.get("lead", [])
+        rhy_targets = targets_by_part.get("rhythm", [])
+        lead_idx = lead_targets[0] if lead_targets else find_target_track("lead")
+        rhy_idx = rhy_targets[0] if rhy_targets else find_target_track("rhythm")
+        if lead_idx is not None and rhy_idx is not None and lead_idx != rhy_idx:
+            lead_rms_map: Optional[dict[int, float]] = None
+            if "lead" in solo_wav_by_part and lead_idx < len(merged_doc.list_tracks()):
+                rep_l_rms = audit_tab_against_audio(
+                    merged_doc,
+                    None,
+                    [lead_idx],
+                    cache_dir=cache_dir,
+                    sync_map_path=sync_map_path,
+                    stem_wav=solo_wav_by_part["lead"],
+                )
+                lead_rms_map = {b.bar_index: b.guitar_db for b in rep_l_rms.bars if b.guitar_db is not None}
+            crep = condense_guitar_layers(
+                merged_doc,
+                lead_idx,
+                rhy_idx,
+                extra_guitar_targets,
+                original_master_doc=master_doc_preview,
+                preserve_master_articulations=True,
+                lead_bar_rms_db=lead_rms_map,
             )
-        for tr_rep in merge_res.tracks:
-            t_idx = tr_rep.target_track_idx
-            if t_idx >= orig_track_count:
+            final_lead_idx = crep.lead_track_idx
+            final_rhy_idx = crep.rhythm_track_idx
+            folded_lead_bars = set(crep.folded_lead_bar_indices)
+            folded_rhy_bars = set(crep.folded_rhythm_bar_indices)
+            silent_lbl = f", {crep.dropped_silent_lead_bars} silent-lead" if crep.dropped_silent_lead_bars else ""
+            condense_summary = (
+                f"2-guitar condense: folded {crep.folded_to_lead_bars} bars->Lead, "
+                f"{crep.folded_to_rhythm_bars} bars->Rhythm | dropped {crep.dropped_duplicate_bars} dupes, "
+                f"{crep.dropped_third_layer_bars} 3rd-layer{silent_lbl} | "
+                f"preserved {crep.preserved_master_articulation_bars} master articulation bars"
+            )
+
+    # Resolve primary surviving track index per part after condensation
+    active_target_by_part: dict[str, int] = {}
+    if final_lead_idx is not None:
+        active_target_by_part["lead"] = final_lead_idx
+    elif targets_by_part.get("lead"):
+        active_target_by_part["lead"] = targets_by_part["lead"][0]
+    if final_rhy_idx is not None:
+        active_target_by_part["rhythm"] = final_rhy_idx
+    elif targets_by_part.get("rhythm"):
+        active_target_by_part["rhythm"] = targets_by_part["rhythm"][0]
+    if targets_by_part.get("bass"):
+        active_target_by_part["bass"] = targets_by_part["bass"][0]
+
+    # 2. Recover stem dropout, onset-collapsed, or pitch-mismatch bars from Master GP
+    # whenever the solo stem WAV confirms Master is decisively better.
+    recovery_summaries: list[str] = []
+    if solo_wav_by_part and merged_doc.num_bars == master_doc_preview.num_bars:
+        for part in ("bass", "lead", "rhythm"):
+            t_idx = active_target_by_part.get(part)
+            solo_wav = solo_wav_by_part.get(part)
+            if t_idx is None or solo_wav is None or t_idx >= orig_track_count or t_idx >= len(merged_doc.list_tracks()):
                 continue
-            part = part_by_target_idx.get(t_idx)
-            solo_wav = solo_wav_by_part.get(part) if part else None
-            if solo_wav is None:
-                continue
-            tgt_active = {n.bar_index for n in merged_doc.get_track_notes(t_idx) if not n.muted}
-            orig_active = {n.bar_index for n in master_doc_preview.get_track_notes(t_idx) if not n.muted}
-            skip_bars = extra_covered_bars if part in ("lead", "rhythm") else set()
-            if not (orig_active - tgt_active - skip_bars):
-                continue
+            skip_bars = folded_lead_bars if part == "lead" else (folded_rhy_bars if part == "rhythm" else set())
             rep_s = audit_tab_against_audio(
                 merged_doc, None, [t_idx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=solo_wav
             )
@@ -965,70 +1008,14 @@ def assemble(
                 bar_lbls = ", ".join(str(b + 1) for b in rec_bars)
                 recovery_summaries.append(f"T{t_idx} ({part}): recovered {len(rec_bars)} bar(s) [{bar_lbls}]")
 
-    refine_summaries: list[str] = []
-    if refine_stems and solo_wav_by_part:
-        for tr_rep in merge_res.tracks:
-            part = part_by_target_idx.get(tr_rep.target_track_idx)
-            solo_wav = solo_wav_by_part.get(part) if part else None
-            if solo_wav is None:
-                continue
-            if part in ("lead", "rhythm") and all_guitar_targets:
-                ctx_tracks = all_guitar_targets
-            else:
-                ctx_tracks = targets_by_part.get(part, [tr_rep.target_track_idx])
-            ref_res = refine_track_against_audio(
-                merged_doc,
-                resolved_audio,
-                tr_rep.target_track_idx,
-                context_tracks=ctx_tracks,
-                cache_dir=cache_dir,
-                sync_map_path=sync_map_path,
-                apply=True,
-                youtube_video_id=yt_video_id,
-                stem_wav=solo_wav,
-            )
-            diff_md = cache_dir / f"{master_gp.stem}_assembled_track{tr_rep.target_track_idx}_diff.md"
-            write_refine_diff_markdown(ref_res, diff_md)
-            refine_summaries.append(
-                f"Track {tr_rep.target_track_idx} ({part}): {len(ref_res.changes)} audio fix(es) vs {solo_wav.name}"
-            )
-
-    condense_summary = ""
-    final_lead_idx: Optional[int] = None
-    final_rhy_idx: Optional[int] = None
-    if condense_guitars:
-        lead_targets = targets_by_part.get("lead", [])
-        rhy_targets = targets_by_part.get("rhythm", [])
-        lead_idx = lead_targets[0] if lead_targets else find_target_track("lead")
-        rhy_idx = rhy_targets[0] if rhy_targets else find_target_track("rhythm")
-        if lead_idx is not None and rhy_idx is not None and lead_idx != rhy_idx:
-            crep = condense_guitar_layers(
-                merged_doc,
-                lead_idx,
-                rhy_idx,
-                extra_guitar_targets,
-                original_master_doc=master_doc_preview,
-                preserve_master_articulations=True,
-            )
-            final_lead_idx = crep.lead_track_idx
-            final_rhy_idx = crep.rhythm_track_idx
-            condense_summary = (
-                f"2-guitar condense: folded {crep.folded_to_lead_bars} bars->Lead, "
-                f"{crep.folded_to_rhythm_bars} bars->Rhythm | dropped {crep.dropped_duplicate_bars} dupes, "
-                f"{crep.dropped_third_layer_bars} 3rd-layer | preserved {crep.preserved_master_articulation_bars} master articulation bars"
-            )
-
+    # 3. Best-source selection (--select-best) BEFORE per-stem refine so we refine the actual winner!
     best_source_notes: list[str] = []
+    guitars_reverted_to_master = False
     if select_best and solo_wav_by_part:
-        orig_track_count = len(master_doc_preview.list_tracks())
-        # 1. Compare independent non-guitar tracks (e.g. Bass) directly against their solo WAV
         for part_key in ("bass",):
             solo_wav = solo_wav_by_part.get(part_key)
-            tgt_list = targets_by_part.get(part_key, [])
-            if solo_wav is None or not tgt_list:
-                continue
-            t_idx = tgt_list[0]
-            if t_idx >= orig_track_count or t_idx >= len(merged_doc.list_tracks()):
+            t_idx = active_target_by_part.get(part_key)
+            if solo_wav is None or t_idx is None or t_idx >= orig_track_count or t_idx >= len(merged_doc.list_tracks()):
                 continue
             rep_m = audit_tab_against_audio(
                 master_doc_preview, None, [t_idx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=solo_wav
@@ -1044,9 +1031,8 @@ def assemble(
             else:
                 best_source_notes.append(f"T{t_idx} ({part_key}): kept Stem ({sc_s:.3f} >= Master {sc_m:.3f})")
 
-        # 2. Compare guitar pair (Lead + Rhythm) against available solo guitar WAVs
-        l_idx = final_lead_idx if final_lead_idx is not None else find_target_track("lead")
-        r_idx = final_rhy_idx if final_rhy_idx is not None else find_target_track("rhythm")
+        l_idx = active_target_by_part.get("lead") if "lead" in active_target_by_part else find_target_track("lead")
+        r_idx = active_target_by_part.get("rhythm") if "rhythm" in active_target_by_part else find_target_track("rhythm")
         g_pair = [i for i in (l_idx, r_idx) if i is not None and i < orig_track_count and i < len(merged_doc.list_tracks())]
         if g_pair:
             m_scores: list[float] = []
@@ -1071,9 +1057,49 @@ def assemble(
                 if avg_m > avg_s + 0.01:
                     for gi in g_pair:
                         restore_track_from_master(merged_doc, gi, master_doc_preview, gi)
+                    guitars_reverted_to_master = True
                     best_source_notes.append(f"Guitars {g_pair}: kept Master ({avg_m:.3f} > Stem {avg_s:.3f})")
                 else:
                     best_source_notes.append(f"Guitars {g_pair}: kept Stem ({avg_s:.3f} >= Master {avg_m:.3f})")
+
+    # 4. Run per-stem audio refinement on the WINNING surviving tracks!
+    refine_summaries: list[str] = []
+    if refine_stems and solo_wav_by_part:
+        surviving_guitars = [
+            active_target_by_part[p]
+            for p in ("lead", "rhythm")
+            if p in active_target_by_part and active_target_by_part[p] < len(merged_doc.list_tracks())
+        ]
+        for part in ("bass", "lead", "rhythm"):
+            t_idx = active_target_by_part.get(part)
+            solo_wav = solo_wav_by_part.get(part)
+            if t_idx is None or solo_wav is None or t_idx >= len(merged_doc.list_tracks()):
+                continue
+            ctx_tracks = surviving_guitars if (part in ("lead", "rhythm") and surviving_guitars) else [t_idx]
+            prot_bars: frozenset[int] = frozenset()
+            if not guitars_reverted_to_master:
+                if part == "lead":
+                    prot_bars = frozenset(folded_lead_bars)
+                elif part == "rhythm":
+                    prot_bars = frozenset(folded_rhy_bars)
+            ref_cfg = RefineConfig(protected_ghost_bars=prot_bars)
+            ref_res = refine_track_against_audio(
+                merged_doc,
+                resolved_audio,
+                t_idx,
+                context_tracks=ctx_tracks,
+                cache_dir=cache_dir,
+                sync_map_path=sync_map_path,
+                config=ref_cfg,
+                apply=True,
+                youtube_video_id=yt_video_id,
+                stem_wav=solo_wav,
+            )
+            diff_md = cache_dir / f"{master_gp.stem}_assembled_track{t_idx}_diff.md"
+            write_refine_diff_markdown(ref_res, diff_md)
+            refine_summaries.append(
+                f"Track {t_idx} ({part}): {len(ref_res.changes)} audio fix(es) vs {solo_wav.name}"
+            )
 
     fretted = [t.track_index for t in merged_doc.list_tracks() if t.is_fretted]
     opt_res = optimize_tracks(merged_doc, fretted, apply=True) if fretted else []

@@ -851,7 +851,10 @@ class CondenseReport:
     folded_to_rhythm_bars: int = 0
     dropped_duplicate_bars: int = 0
     dropped_third_layer_bars: int = 0
+    dropped_silent_lead_bars: int = 0
     preserved_master_articulation_bars: int = 0
+    folded_lead_bar_indices: set[int] = field(default_factory=set)
+    folded_rhythm_bar_indices: set[int] = field(default_factory=set)
 
 
 def remove_track(doc: GPDocument, track_idx: int) -> str:
@@ -1017,6 +1020,7 @@ def condense_guitar_layers(
     *,
     original_master_doc: GPDocument | None = None,
     preserve_master_articulations: bool = True,
+    lead_bar_rms_db: dict[int, float] | None = None,
 ) -> CondenseReport:
     """Fold secondary guitar layers back into a clean 2-guitar `(lead, rhythm)` layout.
 
@@ -1047,6 +1051,13 @@ def condense_guitar_layers(
     if extra_list:
         lead_by_bar = notes_by_bar(doc, lead_track_idx)
         rhy_by_bar = notes_by_bar(doc, rhythm_track_idx)
+        orig_lead_by_bar = (
+            notes_by_bar(original_master_doc, lead_track_idx)
+            if original_master_doc is not None
+            and original_master_doc.num_bars == doc.num_bars
+            and lead_track_idx < len(original_master_doc.list_tracks())
+            else {}
+        )
         master_mbs = doc.root.findall("MasterBars/MasterBar")
 
         for extra_idx in extra_list:
@@ -1076,16 +1087,30 @@ def condense_guitar_layers(
                     report.dropped_duplicate_bars += 1
                     continue
 
+                # 1b. If Lead solo stem is dead silent (< -30 dB) AND original Master Lead also rested
+                # while Rhythm is already playing, do NOT dump split Rhythm chord tones onto silent Lead.
+                if (
+                    not l_notes
+                    and bool(r_notes)
+                    and lead_bar_rms_db is not None
+                    and lead_bar_rms_db.get(bar_idx, 0.0) < -30.0
+                    and not orig_lead_by_bar.get(bar_idx)
+                ):
+                    report.dropped_silent_lead_bars += 1
+                    continue
+
                 # 2. Fold non-overlapping bar into the empty guitar slot
                 dest_idx: int | None = None
                 if not l_notes and same_lead_tuning:
                     dest_idx = lead_track_idx
                     lead_by_bar[bar_idx] = ex_notes
                     report.folded_to_lead_bars += 1
+                    report.folded_lead_bar_indices.add(bar_idx)
                 elif not r_notes and same_rhy_tuning:
                     dest_idx = rhythm_track_idx
                     rhy_by_bar[bar_idx] = ex_notes
                     report.folded_to_rhythm_bars += 1
+                    report.folded_rhythm_bar_indices.add(bar_idx)
                 else:
                     # Both Lead and Rhythm already play distinct parts on this bar (3rd studio overdub)
                     report.dropped_third_layer_bars += 1
@@ -1172,17 +1197,29 @@ def score_audit_report(report: AuditReport) -> float:
     """Compute a unified `[0..1]` audio-accuracy score from a solo-stem `AuditReport`.
 
     Combines waveform CQT chroma similarity (`0.55`), Basic Pitch Jaccard agreement (`0.30`),
-    strong-bar coverage (`0.15`), minus a penalty for flagged mismatch/missing bars (`0.15`).
+    strong-bar coverage (`0.15`), minus penalties for flagged mismatch/missing bars (`0.15`)
+    and severe note-onset collapse on multi-attack bars (`0.10`).
     """
     n_bars = max(1, report.num_bars)
     chromas = [b.chroma_sim for b in report.bars if b.chroma_sim is not None]
     mean_cqt = (sum(chromas) / len(chromas)) if chromas else report.mean_jaccard
     strong = sum(1 for b in report.bars if (b.chroma_sim or 0.0) >= 0.72 and not b.is_flagged)
+
+    # Penalize bars where the stem audio has >= 4 distinct attacks (>= -16 dB)
+    # but the tab collapsed the phrase down to sustained whole/half notes.
+    collapse_deficits = [
+        max(0.0, 1.0 - (b.tab_attack_count / max(1, b.audio_attack_count)))
+        for b in report.bars
+        if b.audio_attack_count >= 4 and (b.guitar_db is None or b.guitar_db >= -16.0)
+    ]
+    collapse_penalty = (sum(collapse_deficits) / n_bars) if collapse_deficits else 0.0
+
     score = (
         0.55 * mean_cqt
         + 0.30 * report.mean_jaccard
         + 0.15 * (strong / n_bars)
         - 0.15 * (report.flagged_count / n_bars)
+        - 0.10 * collapse_penalty
     )
     return round(float(score), 4)
 
@@ -1208,15 +1245,23 @@ def recover_empty_bars_from_master(
     *,
     skip_bar_indices: set[int] | None = None,
     min_master_chroma: float = 0.72,
+    recover_degraded: bool = True,
 ) -> list[int]:
-    """Recover stem dropout bars from `original_master_doc` when solo-stem audio confirms Master is strong.
+    """Recover dropout, onset-collapsed, or `pitch_mismatch` bars from `original_master_doc`
+    whenever solo-stem audio confirms Master is decisively more accurate.
 
-    Only touches bars where:
-    - `doc` has 0 non-muted notes on `target_track_idx` (and the bar is not covered by `skip_bar_indices`).
-    - The solo-stem audit flagged `empty_tab_active_audio` (or, for the song's final bar immediately
-      following a recovered truncated ending bar, audio still confirms a resolving chord hit).
-    - `original_master_doc` has active notes on `orig_track_idx` with matching tuning/capo and
-      scores cleanly against the solo stem (`chroma_sim >= min_master_chroma` and unflagged).
+    Recovers bars (not in `skip_bar_indices`) where `original_master_doc` has active notes
+    with matching tuning/capo, is unflagged, and satisfies one of:
+    1. **Empty stem dropout:** `doc` has 0 non-muted notes and solo audio flagged
+       `empty_tab_active_audio` (or final resolving chord bar immediately after a recovered
+       truncated ending bar), with Master `chroma_sim >= min_master_chroma`.
+    2. **Severe onset-density collapse (`recover_degraded=True`):** solo audio is active
+       (`guitar_db >= -16 dB`, `audio_attack_count >= 5`), Master has `>= 4` attacks and
+       `>= stem_attacks + 3` with `stem_attacks <= 40%` of Master's attacks (e.g. an 8-note
+       arpeggio collapsed to 2 half notes), and Master `chroma_sim >= 0.78`.
+    3. **Active `pitch_mismatch` (`recover_degraded=True`):** solo audio is active
+       (`guitar_db >= -16 dB`), Stem is flagged `pitch_mismatch`, and Master scores
+       `chroma_sim >= 0.80` beating Stem by `>= +0.22` CQT.
     """
     if doc.num_bars != original_master_doc.num_bars:
         return []
@@ -1237,7 +1282,7 @@ def recover_empty_bars_from_master(
     last_bar_idx = doc.num_bars - 1
 
     for bar_idx in range(doc.num_bars):
-        if bar_idx in tgt_active_bars or bar_idx in skip_set or bar_idx not in orig_active_bars:
+        if bar_idx in skip_set or bar_idx not in orig_active_bars:
             continue
         sb = stem_bars.get(bar_idx)
         mb = master_bars.get(bar_idx)
@@ -1245,14 +1290,47 @@ def recover_empty_bars_from_master(
             continue
 
         m_score = mb.chroma_sim if mb.chroma_sim is not None else mb.jaccard
-        is_dropout = "empty_tab_active_audio" in sb.flags and m_score >= min_master_chroma
-        is_truncated_final_chord = (
-            bar_idx == last_bar_idx
-            and (last_bar_idx - 1) in recovered
-            and m_score >= 0.65
-            and mb.jaccard >= 0.40
-        )
-        if is_dropout or is_truncated_final_chord:
+        s_score = sb.chroma_sim if sb.chroma_sim is not None else sb.jaccard
+        is_loud_audio = sb.guitar_db is None or sb.guitar_db >= -16.0
+
+        if bar_idx not in tgt_active_bars:
+            is_dropout = "empty_tab_active_audio" in sb.flags and m_score >= min_master_chroma
+            is_truncated_final_chord = (
+                bar_idx == last_bar_idx
+                and (last_bar_idx - 1) in recovered
+                and m_score >= 0.65
+                and mb.jaccard >= 0.40
+            )
+            # Also catch active loud pickup bars where Stem has 0 notes even if Basic Pitch
+            # missed the empty flag threshold while Master has >= 3 attacks and CQT >= 0.85
+            is_loud_unflagged_dropout = (
+                recover_degraded
+                and sb.guitar_db is not None
+                and sb.guitar_db >= -12.0
+                and sb.audio_attack_count >= 4
+                and mb.tab_attack_count >= 3
+                and m_score >= 0.85
+            )
+            should_recover = is_dropout or is_truncated_final_chord or is_loud_unflagged_dropout
+        elif recover_degraded and is_loud_audio:
+            is_onset_collapse = (
+                sb.guitar_db is not None
+                and sb.audio_attack_count >= 5
+                and mb.tab_attack_count >= 4
+                and (mb.tab_attack_count - sb.tab_attack_count) >= 3
+                and sb.tab_attack_count <= int(0.40 * mb.tab_attack_count)
+                and m_score >= 0.78
+            )
+            is_pitch_mismatch_win = (
+                "pitch_mismatch" in sb.flags
+                and m_score >= 0.80
+                and (m_score - s_score) >= 0.22
+            )
+            should_recover = is_onset_collapse or is_pitch_mismatch_win
+        else:
+            should_recover = False
+
+        if should_recover:
             _copy_single_bar_xml(doc, target_track_idx, bar_idx, original_master_doc, orig_track_idx)
             recovered.append(bar_idx)
 

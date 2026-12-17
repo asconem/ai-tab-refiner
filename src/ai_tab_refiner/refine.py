@@ -89,6 +89,7 @@ class RefineConfig:
     cqt_fix_min_bp_count: int = 2
 
     max_fret: int = 22
+    protected_ghost_bars: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -523,13 +524,15 @@ def propose_refinements(
                 bar_cqt_replacement[bar_idx] = (dom_midi, dom_cqt, max(confs), len(confs))
 
     prev_neighbor_midis: dict[int, set[int]] = {}
+    prev_neighbor_end: dict[int, float] = {}
     next_neighbor_midis: dict[int, set[int]] = {}
     next_neighbor_start: dict[int, float] = {}
     prev_neighbor_sf: dict[int, tuple[int, int]] = {}
     for pos_in_active, tb_idx in enumerate(non_rest_indices):
         if pos_in_active > 0:
-            p_bt = timed_beats[non_rest_indices[pos_in_active - 1]][0]
+            p_bt, _, p_end = timed_beats[non_rest_indices[pos_in_active - 1]]
             prev_neighbor_midis[tb_idx] = {nn.midi for nn in p_bt.notes}
+            prev_neighbor_end[tb_idx] = p_end
             prev_neighbor_sf[tb_idx] = (p_bt.notes[0].string_idx, p_bt.notes[0].fret)
         if pos_in_active + 1 < len(non_rest_indices):
             n_bt, n_start, _ = timed_beats[non_rest_indices[pos_in_active + 1]]
@@ -549,7 +552,14 @@ def propose_refinements(
         bar_audio = audio_by_bar.get(beat.bar_index, [])
 
         # --- Pass B: Ghost / Hallucinated Note Deletion ---
-        if cfg.enable_ghost_deletion and global_peak_rms and global_peak_rms > 1e-5 and audio_mono is not None and sample_rate is not None:
+        if (
+            cfg.enable_ghost_deletion
+            and beat.bar_index not in cfg.protected_ghost_bars
+            and global_peak_rms
+            and global_peak_rms > 1e-5
+            and audio_mono is not None
+            and sample_rate is not None
+        ):
             overlapping_any = [
                 an
                 for an in bar_audio
@@ -826,10 +836,20 @@ def propose_refinements(
                 # already lands on the proposed bend target pitch (e.g. E5 -> F#5 scale step),
                 # YIN likely caught the next picked note early rather than a true string bend.
                 next_midis = next_neighbor_midis.get(tb_idx, set()) if has_immediate_next else set()
+                prev_end = prev_neighbor_end.get(tb_idx)
+                prev_sf = prev_neighbor_sf.get(tb_idx)
+                has_cross_string_ring = (
+                    prev_end is not None
+                    and (b_start - prev_end) <= 0.15
+                    and prev_sf is not None
+                    and prev_sf[0] != note.string_idx
+                )
+                ring_prev_midis = prev_neighbor_midis.get(tb_idx, set()) if has_cross_string_ring else set()
+                bleed_midis = next_midis | ring_prev_midis
                 target_midi = note.midi + int(round(q_bend))
                 if any(
                     nm > note.midi and (nm == target_midi or abs(nm - peak_m) <= 0.75)
-                    for nm in next_midis
+                    for nm in bleed_midis
                 ):
                     bend_res = None
             if bend_res is not None:
