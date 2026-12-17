@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-tab-refiner"
+version = "0.1.0"
+description = "Audio-grounded post-processor ('closer') for Songsterr AI Guitar Pro (.gp) exports"
+requires-python = ">=3.11"
+dependencies = [
+    "lxml",
+    "numpy<2",
+    "scipy",
+    "librosa",
+    "soundfile",
+    "typer",
+    "rich",
+    "pytest",
+]
+
+[project.optional-dependencies]
+ears = [
+    "demucs>=4.1.0",
+    "basic-pitch[onnx]>=0.4.0",
+    "onnxruntime>=1.18.0",
+    "setuptools<81",
+    "yt-dlp",
+    "imageio-ffmpeg",
+    "deno",
+]
+
+[project.scripts]
+ai-tab-refiner = "ai_tab_refiner.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_tab_refiner"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
