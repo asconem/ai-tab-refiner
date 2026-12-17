@@ -141,6 +141,25 @@ class TrackInfo:
             return False
         return True
 
+    @property
+    def is_keyboard(self) -> bool:
+        """True if this track is a keyboard, piano, organ, or synth instrument."""
+        if self.is_percussion or self.is_fretted:
+            return False
+        keyboard_tokens = (
+            "piano",
+            "keyboard",
+            "synth",
+            "organ",
+            "harpsichord",
+            "clavinet",
+            "celesta",
+            "accordion",
+        )
+        inst_l = self.instrument_type.lower()
+        name_l = self.name.strip().lower()
+        return any(tok in inst_l or tok in name_l for tok in keyboard_tokens)
+
 
 @dataclass(frozen=True)
 class BarInfo:

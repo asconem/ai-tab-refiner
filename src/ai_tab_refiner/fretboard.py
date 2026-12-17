@@ -46,7 +46,7 @@ class FretboardWeights:
     chord_open_bonus_scale: float = 0.0
     arpeggio_chord_grip_bonus: float = 2.8
     bend_nut_proximity_cost: float = 1.0
-    hopo_slide_string_change_penalty: float = 8.0
+    hopo_slide_string_change_penalty: float = 16.0
     original_tiebreak: float = 0.02
     fallback_penalty: float = 50.0
 
@@ -82,6 +82,117 @@ class OptimizationResult:
     total_fret_travel_before: float = 0.0
     total_fret_travel_after: float = 0.0
     biggest_jump_reductions: list[JumpReduction] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ErgonomicIssue:
+    """Single ergonomic or structural defect detected by `analyze_track_ergonomics`."""
+
+    bar_index: int  # 0-based
+    beat_index: int
+    category: str
+    voicing: Voicing
+    detail: str
+
+
+@dataclass
+class TrackErgonomicsReport:
+    """Comprehensive fretboard playability & structural audit for a single fretted track."""
+
+    track_idx: int
+    track_name: str
+    total_notes: int
+    active_beats: int
+    total_fret_travel: float = 0.0
+    open_string_bends: list[ErgonomicIssue] = field(default_factory=list)
+    nut_bends: list[ErgonomicIssue] = field(default_factory=list)
+    out_of_range_frets: list[ErgonomicIssue] = field(default_factory=list)
+    wide_span_chords: list[ErgonomicIssue] = field(default_factory=list)
+    multi_string_skip_chords: list[ErgonomicIssue] = field(default_factory=list)
+    close_dyad_skips: list[ErgonomicIssue] = field(default_factory=list)
+    inverted_reach_chords: list[ErgonomicIssue] = field(default_factory=list)
+    open_high_clashes: list[ErgonomicIssue] = field(default_factory=list)
+    high_wound_chords: list[ErgonomicIssue] = field(default_factory=list)
+    broken_legato_transitions: list[ErgonomicIssue] = field(default_factory=list)
+    intrinsic_pitch_stretches: list[ErgonomicIssue] = field(default_factory=list)
+    large_shifts: list[ErgonomicIssue] = field(default_factory=list)
+    broken_ties: list[str] = field(default_factory=list)
+    tuning_midi_violations: list[str] = field(default_factory=list)
+
+    @property
+    def hard_defect_count(self) -> int:
+        """Total count of unplayable / un-idiomatic fretboard or GP8 structural defects."""
+        return (
+            len(self.open_string_bends)
+            + len(self.out_of_range_frets)
+            + len(self.wide_span_chords)
+            + len(self.multi_string_skip_chords)
+            + len(self.close_dyad_skips)
+            + len(self.inverted_reach_chords)
+            + len(self.open_high_clashes)
+            + len(self.high_wound_chords)
+            + len(self.broken_legato_transitions)
+            + len(self.broken_ties)
+            + len(self.tuning_midi_violations)
+        )
+
+
+def is_open_bass_pedal_voicing(
+    voicing: Sequence[tuple[int, int]],
+    *,
+    max_span: int = 3,
+) -> bool:
+    """Return True for idiomatic open-bass-pedal upper triads/dyads (e.g. `x-x-0-11-10-10`).
+
+    Matches chord or arpeggio-cell voicings with a single open bass pedal string
+    (`E/A/D`, `s <= 2`) sitting directly below `>= 2` contiguous upper fretted strings
+    (`span <= max_span`, pedal string gap `<= 1`).
+    """
+    open_strings = sorted({s for s, f in voicing if f == 0})
+    if len(open_strings) != 1 or open_strings[0] > 2:
+        return False
+    fretted = [(s, f) for s, f in voicing if f > 0]
+    if not fretted:
+        return False
+    fretted_strings = sorted({s for s, _ in fretted})
+    if len(fretted_strings) < 2:
+        return False
+    non_open_f = [f for _, f in fretted]
+    if (max(non_open_f) - min(non_open_f)) > max_span:
+        return False
+    if fretted_strings[0] <= open_strings[0]:
+        return False
+    if (fretted_strings[0] - open_strings[0] - 1) > 1:
+        return False
+    fretted_gaps = [
+        max(0, (fretted_strings[k + 1] - fretted_strings[k]) - 1)
+        for k in range(len(fretted_strings) - 1)
+    ]
+    return max(fretted_gaps, default=0) == 0
+
+
+def is_upper_f_shape_inversion(
+    s_lo: int,
+    f_lo: int,
+    f_hi: int,
+    span: int,
+) -> bool:
+    """Return True for standard compact upper-string F-shape/m7 shapes (e.g. `x-x-7-6-5-5`, `x-x-12-10-10-12`)."""
+    return (s_lo >= 2) and (span <= 2) and ((f_lo - f_hi) == 2)
+
+
+def is_index_rooted_barre(
+    by_string: Sequence[tuple[int, int]],
+    min_f: int,
+    span: int,
+) -> bool:
+    """Return True for standard index-rooted E-shape / A-shape barre chords (`span <= 2`).
+
+    In shapes like `1-3-3-2-1-1`, `6-8-8-6-6-6`, `x-10-12-12-12-x`, and `x-10-12-10-11-10`,
+    the lowest fretted bass string sits on the index barre `min_f` while ring/pinky fret `+2`
+    on inner strings — normal forward barre geometry rather than a backwards/muddy claw reach.
+    """
+    return bool(by_string) and (by_string[0][1] == min_f) and (span <= 2)
 
 
 def voicing_anchor(voicing: Voicing) -> float | None:
@@ -250,33 +361,37 @@ def _emission_cost(
         # e.g. Low E fret 4 + G string fret 1, or E:13/A:12/D:10/G:10), while exempting standard
         # compact upper-string F-shape major triads (D-G-B-e like x-x-7-6-5-5 where span <= 2).
         by_string = sorted((s, f) for s, f in voicing if f > 0)
-        for i_lo in range(len(by_string)):
-            s_lo, f_lo = by_string[i_lo]
-            for i_hi in range(i_lo + 1, len(by_string)):
-                s_hi, f_hi = by_string[i_hi]
-                if (s_hi - s_lo) >= 2 and (f_lo - f_hi) >= 2:
-                    is_upper_f_shape = (s_lo >= 2) and (span <= 2) and ((f_lo - f_hi) == 2)
-                    if not is_upper_f_shape:
-                        cost += weights.chord_inverted_reach_weight * ((f_lo - f_hi) - 1)
+        min_f = min(non_open) if non_open else 0
+        index_barre = is_index_rooted_barre(by_string, min_f, span)
+        if not index_barre:
+            for i_lo in range(len(by_string)):
+                s_lo, f_lo = by_string[i_lo]
+                for i_hi in range(i_lo + 1, len(by_string)):
+                    s_hi, f_hi = by_string[i_hi]
+                    if (s_hi - s_lo) >= 2 and (f_lo - f_hi) >= 2:
+                        if not is_upper_f_shape_inversion(s_lo, f_lo, f_hi, span):
+                            cost += weights.chord_inverted_reach_weight * ((f_lo - f_hi) - 1)
 
         # Penalize muddy high-fret 3+ note chords on thick wound low strings (Low E / A at fret >= 10,
         # especially backwards inversions like E:13/A:12/D:10/G:10 or A:12/D:10/G:10 where the wound
         # bass string sits higher up the neck than the upper strings instead of a normal barre root).
         if len(non_open) >= 3:
-            min_f = min(non_open)
             for s_idx, f_val in by_string:
                 if s_idx <= 1 and f_val >= 10:
-                    if f_val > min_f:
+                    if f_val > min_f and not index_barre:
                         cost += weights.chord_high_wound_weight * (f_val - 8)
                     elif f_val >= 11:
                         cost += 0.5 * weights.chord_high_wound_weight * (f_val - 10)
-                elif s_idx == 2 and f_val >= 12 and f_val > min_f:
-                    cost += 0.5 * weights.chord_high_wound_weight * (f_val - 11)
+                elif s_idx == 2 and f_val >= 13 and f_val > min_f and span >= 3:
+                    cost += 0.5 * weights.chord_high_wound_weight * (f_val - 12)
 
     open_count = sum(1 for _, f in voicing if f == 0)
     if open_count > 0:
         if non_open and max(non_open) > weights.open_position_max_fret:
-            cost += weights.open_with_high_fret_weight * (max(non_open) - 4) * open_count
+            if is_open_bass_pedal_voicing(voicing):
+                cost += weights.open_with_high_fret_weight * 1.25
+            else:
+                cost += weights.open_with_high_fret_weight * (max(non_open) - 4) * open_count
         elif max_internal_gap <= 1:
             bonus = weights.open_string_bonus * (
                 weights.chord_open_bonus_scale if len(voicing) > 1 else 1.0
@@ -517,7 +632,12 @@ def _enumerate_arpeggio_cell_grips(
         has_open: bool,
     ) -> None:
         if idx == len(unique_midis):
-            if has_open and max_non_open is not None and max_non_open > open_position_max_fret:
+            if (
+                has_open
+                and max_non_open is not None
+                and max_non_open > open_position_max_fret
+                and not is_open_bass_pedal_voicing(chosen)
+            ):
                 return
             grips.append({m: sf for m, sf in zip(unique_midis, chosen)})
             return
@@ -525,6 +645,7 @@ def _enumerate_arpeggio_cell_grips(
         prev_s = chosen[-1][0] if chosen else -1
         prev_m = unique_midis[idx - 1] if idx > 0 else None
         cur_m = unique_midis[idx]
+        cur_open_strings = {s for s, f in chosen if f == 0}
 
         for s_idx, fret in per_pitch_opts[idx]:
             # Keep ascending arpeggio pitches on non-decreasing strings (natural chord geometry)
@@ -548,7 +669,9 @@ def _enumerate_arpeggio_cell_grips(
                 if new_max - new_min > max_span:
                     continue
             if new_open and new_max is not None and new_max > open_position_max_fret:
-                continue
+                cand_open_strings = cur_open_strings | ({s_idx} if fret == 0 else set())
+                if len(cand_open_strings) > 1 or any(os > 2 for os in cand_open_strings):
+                    continue
 
             string_counts[s_idx] += 1
             chosen.append((s_idx, fret))
@@ -601,6 +724,10 @@ def _score_arpeggio_cell_grip(
     for s_idx, fret in grip.values():
         if s_idx <= 2 and fret >= 13:
             cost += 0.65 * (fret - 12)
+
+    # Slight preference for contiguous all-fretted shapes when available, matching _emission_cost
+    if any(f == 0 for _, f in grip.values()) and non_open and max(non_open) > weights.open_position_max_fret:
+        cost += weights.open_with_high_fret_weight * 1.25
 
     return cost, anchor
 
@@ -694,7 +821,12 @@ def _extract_standalone_arpeggio_grips(
         )
         non_open_f = [f for _, f in p1_sfs if f > 0]
         has_open = any(f == 0 for _, f in p1_sfs)
-        open_high = has_open and bool(non_open_f) and max(non_open_f) > weights.open_position_max_fret
+        open_high = (
+            has_open
+            and bool(non_open_f)
+            and max(non_open_f) > weights.open_position_max_fret
+            and not is_open_bass_pedal_voicing(p1_sfs)
+        )
         span = (max(non_open_f) - min(non_open_f)) if len(non_open_f) > 1 else 0
         return same_str_leaps, open_high, span
 
@@ -1162,3 +1294,273 @@ def optimize_tracks(
             doc.apply_fingering_updates(res.updates, track_idx=tidx)
         results.append(res)
     return results
+
+
+def analyze_track_ergonomics(
+    doc: GPDocument,
+    track_idx: int,
+    *,
+    max_fret: int = 22,
+    max_span: int = 4,
+    large_shift_frets: float = 7.0,
+    weights: FretboardWeights | None = None,
+) -> TrackErgonomicsReport:
+    """Audit a fretted track for ergonomic and structural defects using all hardened rules.
+
+    Mirrors the exact exemptions and penalties of `_emission_cost`, `_transition_cost`, and
+    `_extract_standalone_arpeggio_grips`:
+    - Purely muted dead-note beats (`x` chugs) are ignored so percussive scratches never false-flag
+      anchors or fret jumps.
+    - Open+high-fret clashes exempt idiomatic open-bass-pedal upper triads/dyads (`is_open_bass_pedal_voicing`,
+      e.g. `x-x-0-11-10-10`).
+    - Inverted chord reaches exempt compact upper-string F-shape major triads (`is_upper_f_shape_inversion`,
+      e.g. `x-x-7-6-5-5`).
+    - Close-interval dyads (`<= 7` st) require adjacent strings (`gap == 0`), while `>= 8` st 6ths/octaves
+      naturally skip 1 string.
+    - High-wound 3+ note chords flag thick wound bass strings (`E/A >= 10` above `min_f` or `>= 11`,
+      `D >= 12` above `min_f`).
+    """
+    track = doc.get_track(track_idx)
+    if not track.is_fretted:
+        raise ValueError(
+            f"Track {track_idx} ({track.name!r}, type={track.instrument_type!r}) "
+            "is not a fretted instrument."
+        )
+
+    w = weights or FretboardWeights()
+    report = TrackErgonomicsReport(
+        track_idx=track_idx,
+        track_name=track.name,
+        total_notes=len([n for n in doc.get_track_notes(track_idx) if not n.muted]),
+        active_beats=0,
+        broken_ties=doc.verify_tie_consistency(track_idx),
+        tuning_midi_violations=doc.verify_tuning_midi_invariance(track_idx),
+    )
+
+    all_beats = doc.get_track_beats(track_idx, include_rests=True)
+    beats_by_voice: dict[int, list[BeatRecord]] = defaultdict(list)
+    for b in all_beats:
+        beats_by_voice[b.voice_slot].append(b)
+
+    total_travel = 0.0
+    active_count = 0
+
+    def _classify_voicing_issues(
+        voicing: Voicing,
+        ns: Sequence[NoteRecord],
+    ) -> list[tuple[str, str]]:
+        """Return `(category, detail)` defects present on a single beat voicing."""
+        found: list[tuple[str, str]] = []
+        non_open_v = [f for _, f in voicing if f > 0]
+        span_v = (max(non_open_v) - min(non_open_v)) if len(non_open_v) > 1 else 0
+
+        for n, (s_i, f_i) in zip(ns, voicing):
+            if f_i < 0 or f_i > max_fret:
+                found.append(("out_of_range_fret", f"s{s_i}:f{f_i} outside [0..{max_fret}]"))
+            if n.has_bend and f_i == 0:
+                found.append(("open_string_bend", f"open-string bend on s{s_i}:f0 (MIDI {n.midi})"))
+
+        if len(voicing) >= 2:
+            if span_v > max_span:
+                found.append(("wide_span_chord", f"non-open fret span {span_v} > {max_span}"))
+
+            strings = sorted(s for s, _ in voicing)
+            gaps = [max(0, (strings[k + 1] - strings[k]) - 1) for k in range(len(strings) - 1)]
+            max_gap = max(gaps, default=0)
+            if max_gap >= 2:
+                found.append(("multi_string_skip_chord", f"internal string gap {max_gap} >= 2"))
+            elif len(voicing) == 2 and max_gap >= 1 and abs(ns[0].midi - ns[1].midi) <= 7:
+                found.append(
+                    ("close_dyad_skip", f"close dyad ({abs(ns[0].midi - ns[1].midi)} st) skips {max_gap} string(s)")
+                )
+
+            by_string = sorted((s, f) for s, f in voicing if f > 0)
+            min_f = min(non_open_v) if non_open_v else 0
+            index_barre = is_index_rooted_barre(by_string, min_f, span_v)
+            if not index_barre:
+                found_inv = False
+                for i_lo in range(len(by_string)):
+                    s_lo, f_lo = by_string[i_lo]
+                    for i_hi in range(i_lo + 1, len(by_string)):
+                        s_hi, f_hi = by_string[i_hi]
+                        if (s_hi - s_lo) >= 2 and (f_lo - f_hi) >= 2:
+                            if not is_upper_f_shape_inversion(s_lo, f_lo, f_hi, span_v):
+                                found.append(
+                                    ("inverted_reach_chord", f"inverted reach s{s_lo}:f{f_lo} vs s{s_hi}:f{f_hi}")
+                                )
+                                found_inv = True
+                                break
+                    if found_inv:
+                        break
+
+            if len(non_open_v) >= 3:
+                for s_idx, f_val in by_string:
+                    is_bad_wound = (
+                        (s_idx <= 1 and f_val >= 10 and f_val > min_f and not index_barre)
+                        or (s_idx == 2 and f_val >= 13 and f_val > min_f and span_v >= 3)
+                    )
+                    if is_bad_wound:
+                        found.append(
+                            ("high_wound_chord", f"high wound chord note s{s_idx}:f{f_val} (min fret {min_f})")
+                        )
+                        break
+
+            if (
+                any(f == 0 for _, f in voicing)
+                and non_open_v
+                and max(non_open_v) > w.open_position_max_fret
+                and not is_open_bass_pedal_voicing(voicing)
+            ):
+                found.append(("open_high_clash", f"open string combined with high fret {max(non_open_v)}"))
+
+        return found
+
+    clean_alt_cache: dict[tuple[tuple[int, bool], ...], bool] = {}
+
+    def _has_defect_free_alternative(ns: Sequence[NoteRecord]) -> bool:
+        sig = tuple(sorted((n.midi, n.has_bend) for n in ns))
+        if sig in clean_alt_cache:
+            return clean_alt_cache[sig]
+        cands, used_fb = enumerate_beat_voicings(
+            ns, tuning=track.tuning, capo=track.capo, max_fret=max_fret, max_span=max_span
+        )
+        ok = (not used_fb) and any(not _classify_voicing_issues(cv, ns) for cv in cands)
+        clean_alt_cache[sig] = ok
+        return ok
+
+    for v_slot in sorted(beats_by_voice.keys()):
+        prev_beat: BeatRecord | None = None
+        prev_notes: list[NoteRecord] = []
+        prev_voicing: Voicing | None = None
+        prev_anchor: float | None = None
+        accum_rest = 0.0
+
+        for beat in beats_by_voice[v_slot]:
+            if beat.is_rest:
+                accum_rest += beat.duration_quarters
+                continue
+            if all(n.muted and not n.tie_origin and not n.tie_destination for n in beat.notes):
+                accum_rest += 0.25 * beat.duration_quarters
+                continue
+
+            ns = [n for n in beat.notes if not n.muted]
+            if not ns:
+                accum_rest += 0.25 * beat.duration_quarters
+                continue
+
+            active_count += 1
+            voicing: Voicing = tuple((n.string_idx, n.fret) for n in ns)
+            cur_anchor = voicing_anchor(voicing)
+
+            for n in ns:
+                if (
+                    n.has_bend
+                    and n.fret == 1
+                    and prev_anchor is not None
+                    and prev_anchor > w.open_position_max_fret
+                ):
+                    report.nut_bends.append(
+                        ErgonomicIssue(
+                            beat.bar_index,
+                            beat.beat_index_in_voice,
+                            "nut_bend",
+                            voicing,
+                            f"fret-1 bend on s{n.string_idx}:f1 after mid-neck anchor {prev_anchor:.1f}",
+                        )
+                    )
+
+            raw_issues = _classify_voicing_issues(voicing, ns)
+            if raw_issues:
+                avoidable = _has_defect_free_alternative(ns)
+                for cat, detail in raw_issues:
+                    iss = ErgonomicIssue(beat.bar_index, beat.beat_index_in_voice, cat, voicing, detail)
+                    if cat == "open_string_bend":
+                        report.open_string_bends.append(iss)
+                    elif not avoidable:
+                        report.intrinsic_pitch_stretches.append(iss)
+                    elif cat == "out_of_range_fret":
+                        report.out_of_range_frets.append(iss)
+                    elif cat == "wide_span_chord":
+                        report.wide_span_chords.append(iss)
+                    elif cat == "multi_string_skip_chord":
+                        report.multi_string_skip_chords.append(iss)
+                    elif cat == "close_dyad_skip":
+                        report.close_dyad_skips.append(iss)
+                    elif cat == "inverted_reach_chord":
+                        report.inverted_reach_chords.append(iss)
+                    elif cat == "high_wound_chord":
+                        report.high_wound_chords.append(iss)
+                    elif cat == "open_high_clash":
+                        report.open_high_clashes.append(iss)
+
+            if prev_voicing is not None and prev_beat is not None:
+                if prev_anchor is not None and cur_anchor is not None:
+                    dist = abs(cur_anchor - prev_anchor)
+                    total_travel += dist
+                    if accum_rest < 4.0 and dist >= large_shift_frets:
+                        report.large_shifts.append(
+                            ErgonomicIssue(
+                                beat.bar_index,
+                                beat.beat_index_in_voice,
+                                "large_shift",
+                                voicing,
+                                f"jump {dist:.1f} frets from bar {prev_beat.bar_index + 1} ({prev_anchor:.1f} -> {cur_anchor:.1f})",
+                            )
+                        )
+
+                if accum_rest == 0.0 and len(prev_voicing) == 1 and len(voicing) == 1:
+                    p_note = prev_notes[0]
+                    c_note = ns[0]
+                    is_hopo = p_note.hopo_origin and c_note.hopo_destination
+                    is_slide = p_note.slide_flags is not None and bool(p_note.slide_flags & 0b11)
+                    prev_s = prev_voicing[0][0]
+                    same_str_fret = c_note.midi - track.tuning[prev_s] - track.capo
+                    same_str_playable = (1 if c_note.has_bend else 0) <= same_str_fret <= max_fret
+                    if (is_hopo or is_slide) and prev_s != voicing[0][0] and same_str_playable:
+                        report.broken_legato_transitions.append(
+                            ErgonomicIssue(
+                                beat.bar_index,
+                                beat.beat_index_in_voice,
+                                "broken_legato",
+                                voicing,
+                                f"legato/slide switched string s{prev_s} -> s{voicing[0][0]}",
+                            )
+                        )
+
+            prev_beat = beat
+            prev_notes = ns
+            prev_voicing = voicing
+            prev_anchor = cur_anchor
+            accum_rest = 0.0
+
+    report.active_beats = active_count
+    report.total_fret_travel = round(total_travel, 2)
+    return report
+
+
+def analyze_tracks_ergonomics(
+    doc: GPDocument,
+    track_indices: Sequence[int] | None = None,
+    *,
+    max_fret: int = 22,
+    max_span: int = 4,
+    large_shift_frets: float = 7.0,
+    weights: FretboardWeights | None = None,
+) -> list[TrackErgonomicsReport]:
+    """Audit all specified (or all fretted) tracks in `doc` using `analyze_track_ergonomics`."""
+    indices = (
+        [t.track_index for t in doc.list_tracks() if t.is_fretted]
+        if track_indices is None
+        else list(dict.fromkeys(int(i) for i in track_indices))
+    )
+    return [
+        analyze_track_ergonomics(
+            doc,
+            tidx,
+            max_fret=max_fret,
+            max_span=max_span,
+            large_shift_frets=large_shift_frets,
+            weights=weights,
+        )
+        for tidx in indices
+    ]

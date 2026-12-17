@@ -944,6 +944,22 @@ class TestMoisesStemPrepAndMerge:
         assert Path(asset.youtube_mp4).exists() and Path(asset.youtube_mp4).stat().st_size > 1000
         assert (tmp_path / "out" / "stems_manifest.json").exists()
 
+        # Verify Moises 6-stem filenames with underscores in song title & YouTube video ID + Other/Vocals
+        from ai_tab_refiner.stems import discover_moises_stems
+
+        six_dir = tmp_path / "king-gizzard-float-along"
+        six_dir.mkdir()
+        for stem_part in ("Bass", "Drums", "Lead Guitars", "Other", "Rhythm Guitars", "Vocals"):
+            sf.write(
+                str(six_dir / f"Float Along _ Fill Your Lungs - VXQGIp_rMds - 48kHz-{stem_part}-D major-143bpm.wav"),
+                drums[:4410],
+                sr,
+            )
+        p_map, d_wav, is_mixed = discover_moises_stems(six_dir)
+        assert is_mixed is False
+        assert d_wav is not None and "48kHz-Drums-" in d_wav.name
+        assert set(p_map.keys()) == {"bass", "lead", "rhythm"}
+
     def test_parse_replace_and_append_specs_windows_paths(self) -> None:
         r1 = parse_replace_spec(r"0=C:\tmp\lead.gp:1")
         assert r1.target_track_idx == 0 and r1.source_track_idx == 1 and str(r1.source_gp) == r"C:\tmp\lead.gp"
@@ -1763,3 +1779,753 @@ class TestMoisesStemPrepAndMerge:
         assert new_chatter_midis == orig_chatter_midis
         assert stem_doc.verify_tuning_midi_invariance(1) == []
         assert stem_doc.verify_tie_consistency(1) == []
+
+    def test_track_info_is_keyboard_classification(self) -> None:
+        from ai_tab_refiner.gp_io import TrackInfo
+
+        dummy_tuning = [40, 45, 50, 55, 59, 64]
+
+        def mk_info(name: str, inst_type: str, perc: bool = False) -> TrackInfo:
+            return TrackInfo(
+                track_index=0,
+                track_id=0,
+                name=name,
+                short_name=name[:4],
+                instrument_type=inst_type,
+                instrument_name=name,
+                tuning=[0, 0, 0, 0, 0, 0] if perc else dummy_tuning,
+                capo=0,
+                fret_count=24,
+                is_percussion=perc,
+                note_count=10,
+                unique_note_count=10,
+            )
+
+        assert mk_info("Piano (Upper Staff)", "acousticPiano").is_keyboard is True
+        assert mk_info("Piano (Lower Staff)", "electricPiano").is_keyboard is True
+        assert mk_info("Synth", "electricOrgan").is_keyboard is True
+        assert mk_info("Synth", "leadSynthesizer").is_keyboard is True
+        assert mk_info("Lead Guitar", "electricGuitar").is_keyboard is False
+        assert mk_info("Rhythm Guitar", "steelGuitar").is_keyboard is False
+        assert mk_info("Electric Bass", "electricBass").is_keyboard is False
+        assert mk_info("Vocals", "saxophone").is_keyboard is False
+        assert mk_info("Drums", "drumKit", perc=True).is_keyboard is False
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_consolidate_single_guitar_keys_phrases_bidirectional_and_guardrails(
+        self, tmp_path: Path
+    ) -> None:
+        from ai_tab_refiner.merge import (
+            _append_new_track_slot,
+            _exact_transplant_track,
+            _move_single_bar_between_tracks,
+            _replace_bar_with_empty_rest,
+            consolidate_single_guitar_keys_phrases,
+        )
+
+        # 1. Without a keyboard track, consolidation MUST be a strict no-op even if Lead/Rhythm ping-pong
+        no_keys_doc = GPDocument.load(WORKSPACE_GP)
+        for b in range(20, 32):
+            if b in (25, 26, 27):
+                _replace_bar_with_empty_rest(no_keys_doc, 1, b, 4.0)
+            else:
+                _replace_bar_with_empty_rest(no_keys_doc, 0, b, 4.0)
+        no_keys_doc._reindex()
+        rep_noop = consolidate_single_guitar_keys_phrases(no_keys_doc, 0, 1)
+        assert rep_noop.key_track_indices == []
+        assert rep_noop.total_moved_bars == 0
+
+        # 2. Add an active acousticPiano track and construct two ping-pong phrases + one keys-free phrase:
+        #    - Phrase A (bars 20..31, Piano active): R x 5 (20..24) -> L x 3 (25..27) -> R x 4 (28..31)
+        #      => must move bars [25, 26, 27] Lead -> Rhythm!
+        #    - Bar 32: simultaneous 'B' bar (both Lead & Rhythm active) => MUST stay 'B' untouched!
+        #    - Phrase B (bars 33..43, Piano active): L x 5 (33..37) -> R x 2 (38..39) -> L x 4 (40..43)
+        #      => must move bars [38, 39] Rhythm -> Lead!
+        #    - Phrase C (bars 60..69, Piano SILENT): R x 4 (60..63) -> L x 2 (64..65) -> R x 4 (66..69)
+        #      => Piano inactive (0% keys coverage), MUST NOT move!
+        doc = GPDocument.load(WORKSPACE_GP)
+        src_piano = GPDocument.load(WORKSPACE_GP)
+        key_idx = _append_new_track_slot(doc, src_piano, 1, track_name="Piano (Upper Staff)")
+        _exact_transplant_track(doc, key_idx, src_piano, 1)
+        key_tid = doc._track_order[key_idx]
+        key_tr_el = doc._tracks_by_id[key_tid]
+        inst_type_el = key_tr_el.find(".//InstrumentSet/Type")
+        assert inst_type_el is not None
+        inst_type_el.text = "acousticPiano"
+
+        # Ensure Lead (0), Rhythm (1), and Piano (key_idx) all start with active notes in our test ranges
+        # (Note: in Triangle, Lead is empty on bars 60..75 while Rhythm is active on bars 16..75,
+        # so seed from src_piano Track 1 which is active across 20..43 and 60..69!)
+        from ai_tab_refiner.merge import _copy_single_bar_xml
+
+        for b in list(range(20, 44)) + list(range(60, 70)):
+            for ti in (0, 1, key_idx):
+                _copy_single_bar_xml(doc, ti, b, src_piano, 1)
+
+        # Silence Piano outside 20..43 (specifically silence 55..75 for Phrase C)
+        for b in range(55, 75):
+            _replace_bar_with_empty_rest(doc, key_idx, b, 4.0)
+
+        # Carve Phrase A (20..31): R-majority with L ping-pong at 25..27
+        for b in range(20, 32):
+            if b in (25, 26, 27):
+                _replace_bar_with_empty_rest(doc, 1, b, 4.0)
+            else:
+                _replace_bar_with_empty_rest(doc, 0, b, 4.0)
+        # Bar 32 stays 'B' (both 0 and 1 active!)
+
+        # Carve Phrase B (33..43): L-majority with R ping-pong at 38..39
+        for b in range(33, 44):
+            if b in (38, 39):
+                _replace_bar_with_empty_rest(doc, 0, b, 4.0)
+            else:
+                _replace_bar_with_empty_rest(doc, 1, b, 4.0)
+
+        # Carve Phrase C (60..69, no Piano): R x 4 -> L x 2 -> R x 4
+        for b in range(60, 70):
+            if b in (64, 65):
+                _replace_bar_with_empty_rest(doc, 1, b, 4.0)
+            else:
+                _replace_bar_with_empty_rest(doc, 0, b, 4.0)
+
+        doc._reindex()
+        before_union_by_bar = {
+            b: sorted(
+                n.midi
+                for ti in (0, 1)
+                for n in doc.get_track_notes(ti)
+                if n.bar_index == b and not n.muted
+            )
+            for b in range(doc.num_bars)
+        }
+        bar25_lead_before = [n.midi for n in doc.get_track_notes(0) if n.bar_index == 25]
+        bar38_rhy_before = [n.midi for n in doc.get_track_notes(1) if n.bar_index == 38]
+        assert len(bar25_lead_before) > 0 and len(bar38_rhy_before) > 0
+
+        rep = consolidate_single_guitar_keys_phrases(doc, 0, 1)
+        assert rep.key_track_indices == [key_idx]
+        assert rep.consolidated_phrases == 2
+        assert rep.moved_lead_to_rhythm_bars == [25, 26, 27]
+        assert rep.moved_rhythm_to_lead_bars == [38, 39]
+
+        # Phrase A (20..31) is now 100% on Rhythm (Track 1) and empty on Lead (Track 0)
+        for b in range(20, 32):
+            assert [n for n in doc.get_track_notes(0) if n.bar_index == b] == []
+            assert len([n for n in doc.get_track_notes(1) if n.bar_index == b]) > 0
+        assert [n.midi for n in doc.get_track_notes(1) if n.bar_index == 25] == bar25_lead_before
+
+        # Bar 32 ('B') still has both Lead and Rhythm untouched
+        assert len([n for n in doc.get_track_notes(0) if n.bar_index == 32]) > 0
+        assert len([n for n in doc.get_track_notes(1) if n.bar_index == 32]) > 0
+
+        # Phrase B (33..43) is now 100% on Lead (Track 0) and empty on Rhythm (Track 1)
+        for b in range(33, 44):
+            assert len([n for n in doc.get_track_notes(0) if n.bar_index == b]) > 0
+            assert [n for n in doc.get_track_notes(1) if n.bar_index == b] == []
+        assert [n.midi for n in doc.get_track_notes(0) if n.bar_index == 38] == bar38_rhy_before
+
+        # Phrase C (60..69, Piano silent) was NOT altered
+        assert len([n for n in doc.get_track_notes(0) if n.bar_index == 64]) > 0
+        assert [n for n in doc.get_track_notes(1) if n.bar_index == 64] == []
+
+        # Combined (Lead + Rhythm) MIDI pitch content per bar is 100% invariant across the entire song!
+        after_union_by_bar = {
+            b: sorted(
+                n.midi
+                for ti in (0, 1)
+                for n in doc.get_track_notes(ti)
+                if n.bar_index == b and not n.muted
+            )
+            for b in range(doc.num_bars)
+        }
+        assert after_union_by_bar == before_union_by_bar
+
+        # Round-trip save, unique <Bar id> per MasterBar check, MIDI & tie invariants
+        out_gp = tmp_path / "consolidated_keys_continuity.gp"
+        doc.save(out_gp)
+        reloaded = GPDocument.load(out_gp)
+        for ti in (0, 1):
+            assert reloaded.verify_tuning_midi_invariance(ti) == []
+            assert reloaded.verify_tie_consistency(ti) == []
+            mbs = reloaded.root.findall("MasterBars/MasterBar")
+            bar_ids = [int((mb.findtext("Bars") or "").split()[ti]) for mb in mbs]
+            assert len(bar_ids) == len(set(bar_ids)), f"Duplicate <Bar id> on track {ti}"
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_condense_guitar_layers_drops_duplicate_keys_rhythm_chords_on_empty_lead(self) -> None:
+        from ai_tab_refiner.merge import (
+            _append_new_track_slot,
+            _copy_single_bar_xml,
+            _exact_transplant_track,
+            _replace_bar_with_empty_rest,
+            condense_guitar_layers,
+        )
+
+        doc = GPDocument.load(WORKSPACE_GP)
+        orig_master = GPDocument.load(WORKSPACE_GP)
+        # Clear Lead (Track 0) on bar 16 in both doc and orig_master while Rhythm (Track 1) plays chords
+        _replace_bar_with_empty_rest(doc, 0, 16, 4.0)
+        _replace_bar_with_empty_rest(orig_master, 0, 16, 4.0)
+        doc._reindex()
+        orig_master._reindex()
+
+        # Find a bar on Rhythm with a >= 4-note chord (or synthesize one onto bar 16)
+        chord_bar = next(
+            bt.bar_index
+            for bt in doc.get_track_beats(1)
+            if len([n for n in bt.notes if not n.muted]) >= 4
+        )
+        _copy_single_bar_xml(doc, 1, 16, orig_master, 1)
+        if chord_bar != 16:
+            # Copy chord_bar from orig_master Track 1 onto bar 16 of both doc and orig_master Track 1
+            src_mb = orig_master.root.findall("MasterBars/MasterBar")[chord_bar]
+            src_bid = int((src_mb.findtext("Bars") or "").split()[1])
+            for target_d in (doc, orig_master):
+                t_mb = target_d.root.findall("MasterBars/MasterBar")[16]
+                b_el = t_mb.find("Bars")
+                toks = b_el.text.split()
+                toks[1] = str(src_bid)
+                b_el.text = " ".join(toks)
+                target_d._reindex()
+
+        # Add an active Piano track on bar 16
+        key_idx = _append_new_track_slot(doc, orig_master, 1, track_name="Piano (Upper Staff)")
+        _exact_transplant_track(doc, key_idx, orig_master, 1)
+        doc._tracks_by_id[doc._track_order[key_idx]].find(".//InstrumentSet/Type").text = "acousticPiano"
+
+        # Add a secondary guitar track whose bar 16 has a 4+ note chord with identical pitch classes
+        # (including an upper octave note so exact MIDI set differs while pitch-class set matches!)
+        extra_idx = _append_new_track_slot(doc, doc, 1, track_name="Lead Guitar (Layer 2)")
+        _exact_transplant_track(doc, extra_idx, doc, 1)
+        for b in range(doc.num_bars):
+            if b != 16:
+                _replace_bar_with_empty_rest(doc, extra_idx, b, 4.0)
+        doc._reindex()
+        ex_n0 = [n for n in doc.get_track_notes(extra_idx) if n.bar_index == 16 and not n.muted][0]
+        # Shift one note +12 semitones if playable on high string so ex_midis != r_midis while ex_pcs <= r_pcs
+        if ex_n0.midi + 12 <= 86:
+            for s_i, open_m in enumerate([40, 45, 50, 55, 59, 64]):
+                f_i = (ex_n0.midi + 12) - open_m
+                if 0 <= f_i <= 22:
+                    doc.apply_note_pitch_updates(
+                        [NotePitchUpdate(ex_n0.occurrence_key, ex_n0.midi + 12, s_i, f_i)],
+                        track_idx=extra_idx,
+                    )
+                    break
+
+        crep = condense_guitar_layers(
+            doc,
+            lead_track_idx=0,
+            rhythm_track_idx=1,
+            extra_track_indices=[extra_idx],
+            original_master_doc=orig_master,
+        )
+        assert crep.dropped_duplicate_bars >= 1
+        assert [n for n in doc.get_track_notes(0) if n.bar_index == 16] == []
+
+    def test_real_random_company_single_guitar_keys_pingpong_consolidation(self) -> None:
+        from ai_tab_refiner.merge import consolidate_single_guitar_keys_phrases
+
+        rc_raw = Path("workspace/Aqueous-Random_Company-12-14-2026.gp")
+        if not rc_raw.exists():
+            pytest.skip("Random Company raw fixture not present")
+
+        rc_doc = GPDocument.load(rc_raw)
+        rc_doc.auto_unhalve_halftime_grid()
+        assert rc_doc.num_bars == 354
+
+        # Before consolidation: Bars 235-242 (0-based 234..241) jump onto Lead (T0)
+        # in the middle of an active Piano/Synth section flanked by Rhythm (T1)!
+        assert all(
+            len([n for n in rc_doc.get_track_notes(0) if n.bar_index == b]) > 0
+            and len([n for n in rc_doc.get_track_notes(1) if n.bar_index == b]) == 0
+            for b in range(234, 242)
+        )
+
+        rep = consolidate_single_guitar_keys_phrases(rc_doc, 0, 1)
+        assert rep.key_track_indices == [5, 6, 7]
+        assert rep.moved_lead_to_rhythm_bars == list(range(234, 242))
+        assert rep.moved_rhythm_to_lead_bars == []
+
+        # Bars 235-242 are now continuous on Rhythm (T1); keys-free solo climax Bars 33-34 (32..33) stay on Lead (T0)!
+        for b in range(234, 242):
+            assert [n for n in rc_doc.get_track_notes(0) if n.bar_index == b] == []
+            assert len([n for n in rc_doc.get_track_notes(1) if n.bar_index == b]) > 0
+        for b in (32, 33):
+            assert len([n for n in rc_doc.get_track_notes(0) if n.bar_index == b]) > 0
+
+        for ti in (0, 1):
+            assert rc_doc.verify_tuning_midi_invariance(ti) == []
+            assert rc_doc.verify_tie_consistency(ti) == []
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_condense_guitar_layers_affinity_and_strict_silent_stem_crossfold_guards(
+        self, tmp_path: Path
+    ) -> None:
+        from ai_tab_refiner.merge import (
+            _append_new_track_slot,
+            _copy_single_bar_xml,
+            _replace_bar_with_empty_rest,
+            condense_guitar_layers,
+        )
+
+        doc = GPDocument.load(WORKSPACE_GP)
+        orig_master = GPDocument.load(WORKSPACE_GP)
+        donor_bar = next(
+            b
+            for b in range(doc.num_bars)
+            if len([n for n in doc.get_track_notes(1) if n.bar_index == b and not n.muted]) >= 2
+        )
+
+        # Bar 20: Both T0 (Lead) and T1 (Rhythm) are empty -> Rhythm Layer 2 MUST fold into T1 (Rhythm), NOT T0!
+        # Bar 21: T1 (Rhythm) is occupied, T0 (Lead) is empty, lead_bar_rms_db[21] = -55 dB, EVEN WITH orig_master
+        #         having bleed on T0[21] -> Rhythm Layer 2 MUST NOT cross-fold onto silent T0!
+        for b in (20, 21):
+            _replace_bar_with_empty_rest(doc, 0, b, 4.0)
+        _replace_bar_with_empty_rest(doc, 1, 20, 4.0)
+        _copy_single_bar_xml(doc, 1, 21, orig_master, 1)
+        _copy_single_bar_xml(orig_master, 0, 21, orig_master, 1)  # simulate full-mix bleed on Master Lead
+
+        rhy_extra = _append_new_track_slot(doc, orig_master, 1, track_name="Rhythm Guitar (Layer 2)")
+        for b in range(doc.num_bars):
+            _replace_bar_with_empty_rest(doc, rhy_extra, b, 4.0)
+        _copy_single_bar_xml(doc, rhy_extra, 20, orig_master, 1)
+        _copy_single_bar_xml(doc, rhy_extra, 21, orig_master, 1)
+        # Shift Bar 21 pitch on rhy_extra by +2 st so it isn't dropped as a strict subset duplicate of T1
+        doc._reindex()
+        n21 = [n for n in doc.get_track_notes(rhy_extra) if n.bar_index == 21 and not n.muted][0]
+        if n21.fret + 2 <= 22:
+            doc.apply_note_pitch_updates(
+                [NotePitchUpdate(n21.occurrence_key, n21.midi + 2, n21.string_idx, n21.fret + 2)],
+                track_idx=rhy_extra,
+            )
+
+        crep = condense_guitar_layers(
+            doc,
+            lead_track_idx=0,
+            rhythm_track_idx=1,
+            extra_track_indices=[rhy_extra],
+            original_master_doc=orig_master,
+            lead_bar_rms_db={20: -10.0, 21: -55.0},
+        )
+        # Bar 20 went to Rhythm (T1), leaving Lead (T0) empty; Bar 21 was blocked from silent Lead!
+        assert 20 in crep.folded_rhythm_bar_indices
+        assert [n for n in doc.get_track_notes(0) if n.bar_index == 20] == []
+        assert len([n for n in doc.get_track_notes(1) if n.bar_index == 20]) >= 2
+        assert crep.dropped_silent_lead_bars == 1
+        assert [n for n in doc.get_track_notes(0) if n.bar_index == 21] == []
+
+        # Also verify prep_moises_stems names YouTube MP4s with song slug and zero '+' characters
+        song_dir = tmp_path / "aqueous-skyway"
+        song_dir.mkdir()
+        sr = 22050
+        y = np.zeros((sr, 2), dtype=np.float32)
+        sf.write(str(song_dir / "Lead Guitars.wav"), y, sr)
+        sf.write(str(song_dir / "Drums.wav"), y, sr)
+        man = prep_moises_stems(song_dir)
+        mp4_name = Path(man.assets[0].youtube_mp4).name
+        assert "+" not in mp4_name
+        assert mp4_name == "aqueous-skyway-LEAD-drums.mp4"
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_unscramble_master_guitars_with_stems_and_credit_triage(self, tmp_path: Path) -> None:
+        from ai_tab_refiner.ears import AuditReport, BarAudit
+        from ai_tab_refiner.merge import (
+            _copy_single_bar_xml,
+            _replace_bar_with_empty_rest,
+            evaluate_stem_credit_triage,
+            unscramble_master_guitars_with_stems,
+        )
+
+        doc = GPDocument.load(WORKSPACE_GP)
+        src = GPDocument.load(WORKSPACE_GP)
+        # Bar 0 on Track 0 has HOPOs in Triangle; find two distinct pitched bars
+        b_donor_a = 0
+        b_donor_b = next(
+            b
+            for b in range(16, doc.num_bars)
+            if [n.midi for n in src.get_track_notes(1) if n.bar_index == b and not n.muted]
+            != [n.midi for n in src.get_track_notes(0) if n.bar_index == 0 and not n.muted]
+            and len([n for n in src.get_track_notes(1) if n.bar_index == b and not n.muted]) >= 3
+        )
+        midis_a = [n.midi for n in src.get_track_notes(0) if n.bar_index == b_donor_a and not n.muted]
+        midis_b = [n.midi for n in src.get_track_notes(1) if n.bar_index == b_donor_b and not n.muted]
+        assert midis_a and midis_b and midis_a != midis_b
+
+        # Use bar 0 itself for T0->T1 (preserving HOPOs!), bar b_donor_b for T1->T0, and 3 dual bars:
+        _replace_bar_with_empty_rest(doc, 1, 0, 4.0)  # Bar 0: T0 has HOPOs, T1 empty -> must move T0->T1 & keep HOPOs!
+        _replace_bar_with_empty_rest(doc, 0, b_donor_b, 4.0)  # Bar b_donor_b: T1 active, T0 empty -> must move T1->T0!
+
+        dual_bars = [
+            b
+            for b in range(20, doc.num_bars)
+            if b != b_donor_b
+            and len([n for n in doc.get_track_notes(0) if n.bar_index == b and not n.muted]) >= 2
+            and len([n for n in doc.get_track_notes(1) if n.bar_index == b and not n.muted]) >= 2
+            and [n.midi for n in doc.get_track_notes(0) if n.bar_index == b and not n.muted]
+            != [n.midi for n in doc.get_track_notes(1) if n.bar_index == b and not n.muted]
+        ]
+        assert len(dual_bars) >= 3
+        b_swap, b_bleed_clear, b_bleed_rescue = dual_bars[:3]
+        doc._reindex()
+
+        swap_t0_before = [n.midi for n in doc.get_track_notes(0) if n.bar_index == b_swap and not n.muted]
+        swap_t1_before = [n.midi for n in doc.get_track_notes(1) if n.bar_index == b_swap and not n.muted]
+        rescue_t0_before = [n.midi for n in doc.get_track_notes(0) if n.bar_index == b_bleed_rescue and not n.muted]
+
+        def mk_ba(bi: int, cqt: float, db: float, flags: list[str] | None = None) -> BarAudit:
+            return BarAudit(
+                bar_index=bi,
+                start_sec=float(bi),
+                end_sec=float(bi + 1),
+                tab_note_count=4,
+                audio_note_count=4,
+                tab_pitch_classes=["E"],
+                audio_pitch_classes=["E"],
+                jaccard=cqt,
+                flags=list(flags or []),
+                chroma_sim=cqt,
+                guitar_db=db,
+            )
+
+        ll_bars, lr_bars, rr_bars, rl_bars = [], [], [], []
+        for bi in range(doc.num_bars):
+            if bi == 0:
+                ll_bars.append(mk_ba(bi, 0.20, -52.0, ["silent_audio_active_tab"]))
+                lr_bars.append(mk_ba(bi, 0.88, -4.0))
+                rr_bars.append(mk_ba(bi, 0.00, -4.0, ["empty_tab_active_audio"]))
+                rl_bars.append(mk_ba(bi, 0.00, -52.0))
+            elif bi == b_donor_b:
+                ll_bars.append(mk_ba(bi, 0.00, -5.0, ["empty_tab_active_audio"]))
+                lr_bars.append(mk_ba(bi, 0.00, -48.0))
+                rr_bars.append(mk_ba(bi, 0.25, -48.0, ["silent_audio_active_tab"]))
+                rl_bars.append(mk_ba(bi, 0.91, -5.0))
+            elif bi == b_swap:
+                ll_bars.append(mk_ba(bi, 0.45, -6.0))
+                lr_bars.append(mk_ba(bi, 0.89, -5.0))
+                rr_bars.append(mk_ba(bi, 0.42, -5.0))
+                rl_bars.append(mk_ba(bi, 0.87, -6.0))
+            elif bi == b_bleed_clear:
+                ll_bars.append(mk_ba(bi, 0.30, -55.0, ["silent_audio_active_tab"]))
+                lr_bars.append(mk_ba(bi, 0.70, -4.0))
+                rr_bars.append(mk_ba(bi, 0.88, -4.0))
+                rl_bars.append(mk_ba(bi, 0.20, -55.0))
+            elif bi == b_bleed_rescue:
+                ll_bars.append(mk_ba(bi, 0.20, -55.0, ["silent_audio_active_tab"]))
+                lr_bars.append(mk_ba(bi, 0.92, -4.0))
+                rr_bars.append(mk_ba(bi, 0.50, -4.0))
+                rl_bars.append(mk_ba(bi, 0.20, -55.0))
+            else:
+                ll_bars.append(mk_ba(bi, 0.90, -6.0))
+                lr_bars.append(mk_ba(bi, 0.50, -6.0))
+                rr_bars.append(mk_ba(bi, 0.90, -6.0))
+                rl_bars.append(mk_ba(bi, 0.50, -6.0))
+
+        def wrap_rep(tidx: int, bs: list[BarAudit]) -> AuditReport:
+            fl = [b for b in bs if b.is_flagged]
+            fc: dict[str, int] = {}
+            for b in fl:
+                for f in b.flags:
+                    fc[f] = fc.get(f, 0) + 1
+            return AuditReport(
+                gp_file="m.gp",
+                audio_file="s.wav",
+                track_idx=tidx,
+                track_indices=[tidx],
+                track_name=f"T{tidx}",
+                track_names=[f"T{tidx}"],
+                youtube_video_id=None,
+                sync_source="sync",
+                num_bars=len(bs),
+                mean_jaccard=sum(b.jaccard for b in bs) / len(bs),
+                flagged_count=len(fl),
+                flag_counts=fc,
+                bars=bs,
+            )
+
+        urep = unscramble_master_guitars_with_stems(
+            doc,
+            0,
+            1,
+            rep_lead_on_lead=wrap_rep(0, ll_bars),
+            rep_lead_on_rhythm=wrap_rep(0, lr_bars),
+            rep_rhythm_on_rhythm=wrap_rep(1, rr_bars),
+            rep_rhythm_on_lead=wrap_rep(1, rl_bars),
+        )
+        assert 0 in urep.moved_lead_to_rhythm_bars
+        assert b_bleed_rescue in urep.moved_lead_to_rhythm_bars
+        assert b_donor_b in urep.moved_rhythm_to_lead_bars
+        assert b_swap in urep.swapped_dual_bars
+        assert b_bleed_clear in urep.cleared_silent_lead_bars
+
+        # Verify exact note moves, HOPO articulation survival on Bar 0 -> Rhythm, swap, and bleed clearing!
+        assert [n for n in doc.get_track_notes(0) if n.bar_index == 0] == []
+        r0_notes = [n for n in doc.get_track_notes(1) if n.bar_index == 0 and not n.muted]
+        assert [n.midi for n in r0_notes] == midis_a
+        assert any(n.hopo_origin for n in r0_notes)
+
+        assert [n.midi for n in doc.get_track_notes(0) if n.bar_index == b_donor_b and not n.muted] == midis_b
+        assert [n for n in doc.get_track_notes(1) if n.bar_index == b_donor_b] == []
+
+        assert [n.midi for n in doc.get_track_notes(0) if n.bar_index == b_swap and not n.muted] == swap_t1_before
+        assert [n.midi for n in doc.get_track_notes(1) if n.bar_index == b_swap and not n.muted] == swap_t0_before
+
+        assert [n for n in doc.get_track_notes(0) if n.bar_index == b_bleed_clear] == []
+        assert [n for n in doc.get_track_notes(0) if n.bar_index == b_bleed_rescue] == []
+        assert [n.midi for n in doc.get_track_notes(1) if n.bar_index == b_bleed_rescue and not n.muted] == rescue_t0_before
+
+        out_gp = tmp_path / "unscrambled.gp"
+        doc.save(out_gp)
+        reloaded = GPDocument.load(out_gp)
+        for ti in (0, 1):
+            assert reloaded.verify_tuning_midi_invariance(ti) == []
+            assert reloaded.verify_tie_consistency(ti) == []
+            mbs = reloaded.root.findall("MasterBars/MasterBar")
+            bids = [int((mb.findtext("Bars") or "").split()[ti]) for mb in mbs]
+            assert len(bids) == len(set(bids))
+
+        # Test credit triage verdicts: strong Lead (0.85) + strong Bass (0.82) + masked Rhythm (0.66) => +1 turn (Rhythm only!)
+        strong_rep = wrap_rep(0, [mk_ba(i, 0.88, -6.0) for i in range(100)])
+        bass_rep = wrap_rep(2, [mk_ba(i, 0.84, -5.0) for i in range(100)])
+        masked_rhy_bars = [
+            mk_ba(i, 0.45, -5.0, ["pitch_mismatch"]) if i < 30 else mk_ba(i, 0.82, -5.0)
+            for i in range(100)
+        ]
+        weak_rhy_rep = wrap_rep(1, masked_rhy_bars)
+        triage = evaluate_stem_credit_triage(
+            raw_reports={"lead": (0, strong_rep), "rhythm": (1, weak_rhy_rep), "bass": (2, bass_rep)},
+            local_reports={"lead": (0, strong_rep), "rhythm": (1, weak_rhy_rep), "bass": (2, bass_rep)},
+        )
+        by_part = {v.part: v for v in triage.verdicts}
+        assert by_part["lead"].recommend_upload is False
+        assert by_part["bass"].recommend_upload is False
+        assert by_part["rhythm"].recommend_upload is True
+        assert triage.recommended_extra_turns == 1
+        assert triage.total_song_turns == 2
+
+    def test_open_bass_pedal_upper_triad_beats_two_string_skip_high_wound_stretch(self) -> None:
+        from ai_tab_refiner.fretboard import FretboardWeights, _optimize_voice_beats
+        from ai_tab_refiner.gp_io import BeatRecord
+
+        tuning = [40, 45, 50, 55, 59, 64]
+
+        def mk_chord(idx: int, sfs_midis: list[tuple[int, int, int]]) -> BeatRecord:
+            notes = [
+                NoteRecord(
+                    occurrence_key=(0, 0, idx, ni),
+                    note_id=idx * 10 + ni,
+                    beat_id=idx,
+                    bar_id=0,
+                    voice_id=0,
+                    bar_index=0,
+                    voice_slot=0,
+                    beat_index_in_voice=idx,
+                    note_index_in_beat=ni,
+                    string_idx=s,
+                    fret=f,
+                    midi=m,
+                )
+                for ni, (s, f, m) in enumerate(sfs_midis)
+            ]
+            return BeatRecord(
+                beat_id=idx,
+                bar_id=0,
+                voice_id=0,
+                bar_index=0,
+                voice_slot=0,
+                beat_index_in_voice=idx,
+                duration_quarters=1.0,
+                rhythm_ref=0,
+                dynamic="F",
+                notes=notes,
+            )
+
+        # 1. King Gizzard Float Along Bar 81 D-drone chord (D3=50, F#4=66, A4=69, D5=74):
+        #    MUST keep 4-adjacent-string open-D pedal triad x-x-0-11-10-10 [(2,0),(3,11),(4,10),(5,10)]
+        #    instead of 2-string-skip Low-E fret-10 stretch 10-x-x-11-10-10 [(0,10),(3,11),(4,10),(5,10)]!
+        # 2. Normal mid-neck D major chord (D3=50, A3=57, D4=62, F#4=66) right next to fret 7:
+        #    MUST still prefer contiguous fretted A-shape barre x-5-7-7-7-x!
+        beats = [
+            mk_chord(0, [(0, 10, 50), (3, 11, 66), (4, 10, 69), (5, 10, 74)]),
+            mk_chord(1, [(1, 7, 52), (2, 9, 59), (3, 9, 64)]),  # E5 anchor around fret 7-9
+            mk_chord(2, [(1, 5, 50), (2, 7, 57), (3, 7, 62), (4, 7, 66)]),
+        ]
+        assign, _, _ = _optimize_voice_beats(
+            beats, tuning=tuning, capo=0, max_fret=22, max_span=4, weights=FretboardWeights()
+        )
+        assert sorted(assign[0][2]) == [(2, 0), (3, 11), (4, 10), (5, 10)]
+        assert sorted(assign[2][2]) == [(1, 5), (2, 7), (3, 7), (4, 7)]
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_bass_missing_bar_fill_rejects_guitar_register_drone_bleed(self) -> None:
+        from ai_tab_refiner.merge import _replace_bar_with_empty_rest
+
+        doc = GPDocument.load(WORKSPACE_GP)
+        # Clear Bass (Track 2) on Bar 0 and Bar 1
+        _replace_bar_with_empty_rest(doc, 2, 0, 4.0)
+        _replace_bar_with_empty_rest(doc, 2, 1, 4.0)
+        doc._reindex()
+
+        windows = load_bar_windows(None, num_bars=doc.num_bars, default_bpm=120.0)
+        # Bar 0 (0..2s): high-register D3/A3 (MIDI 50/57) guitar/sitar drone bleed -> MUST BE REJECTED!
+        # Bar 1 (2..4s): genuine bass-register F#1/A1 (MIDI 30/33) notes -> MUST BE FILLED!
+        audio_notes = [
+            TranscribedNote(0.2, 0.8, 50, 0.85, False),
+            TranscribedNote(1.0, 1.8, 57, 0.85, False),
+            TranscribedNote(2.2, 2.9, 30, 0.85, False),
+            TranscribedNote(3.1, 3.8, 33, 0.85, False),
+        ]
+        res = propose_refinements(
+            doc,
+            target_track=2,
+            audio_notes=audio_notes,
+            bar_windows=windows,
+            context_tracks=[2],
+            config=RefineConfig(
+                enable_pitch_correction=False,
+                enable_ghost_deletion=False,
+                enable_bend_insertion=False,
+                enable_bar_fills=True,
+            ),
+        )
+        filled_bars = [f.bar_index for f in res.bar_fills]
+        assert 0 not in filled_bars
+        assert 1 in filled_bars
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_hybrid_bar_mapped_transplant_unmapped_id_safety_and_cross_fold_tracking(self) -> None:
+        from ai_tab_refiner.merge import (
+            _append_new_track_slot,
+            _exact_transplant_track,
+            _regrid_transplant_track,
+            condense_guitar_layers,
+        )
+
+        master_doc = GPDocument.load(WORKSPACE_GP)
+        src_doc = GPDocument.load(WORKSPACE_GP)
+
+        active_t1_bars = sorted({n.bar_index for n in src_doc.get_track_notes(1) if not n.muted})
+        assert len(active_t1_bars) >= 6
+        unmapped_active = active_t1_bars[0]
+        mapped_check = active_t1_bars[1]
+        expected_mapped_notes = len([n for n in src_doc.get_track_notes(1) if n.bar_index == mapped_check])
+
+        # 1. Verify _exact_transplant_track with -1 unmapped sentinel never collides Beat/Bar/Voice IDs
+        bar_map = {i: (-1 if i == unmapped_active else i) for i in range(master_doc.num_bars)}
+        _exact_transplant_track(master_doc, 1, src_doc, 1, bar_index_map=bar_map)
+
+        assert len([n for n in master_doc.get_track_notes(1) if n.bar_index == unmapped_active]) == 0
+        assert len([n for n in master_doc.get_track_notes(1) if n.bar_index == mapped_check]) == expected_mapped_notes
+        assert not master_doc.verify_tuning_midi_invariance(1)
+        assert not master_doc.verify_tie_consistency(1)
+
+        # 2. Verify hybrid only_bar_indices regrid projects notes back into the unmapped straddle bar
+        # without altering any 1-to-1 mapped bars or creating duplicate <Bar id> slots
+        wins = load_bar_windows(None, num_bars=master_doc.num_bars, default_bpm=120.0)
+        _regrid_transplant_track(
+            master_doc,
+            1,
+            src_doc,
+            1,
+            master_windows=wins,
+            src_windows=wins,
+            only_bar_indices={unmapped_active},
+        )
+        assert len([n for n in master_doc.get_track_notes(1) if n.bar_index == unmapped_active]) > 0
+        assert len([n for n in master_doc.get_track_notes(1) if n.bar_index == mapped_check]) == expected_mapped_notes
+        seen_bar_ids: set[int] = set()
+        for mb in master_doc.root.findall("MasterBars/MasterBar"):
+            for tok in (mb.findtext("Bars") or "").split():
+                bid = int(tok)
+                assert bid not in seen_bar_ids
+                seen_bar_ids.add(bid)
+
+        # 3. Verify condense_guitar_layers separates same-stem vs cross-stem folded bar indices
+        from ai_tab_refiner.merge import _replace_bar_with_empty_rest
+
+        same_stem_bar = active_t1_bars[2]
+        cross_stem_bar = active_t1_bars[3]
+        extra_idx = _append_new_track_slot(master_doc, src_doc, 1, track_name="Rhythm Guitar (Layer 2)")
+        _exact_transplant_track(master_doc, extra_idx, src_doc, 1)
+
+        # Clear Rhythm (T1) on same_stem_bar (and put identical pitches on Lead T0 to test filling_own_empty_rhythm!),
+        # and clear Lead (T0) while keeping Rhythm (T1) occupied on cross_stem_bar
+        from ai_tab_refiner.merge import _copy_single_bar_xml
+
+        _copy_single_bar_xml(master_doc, 0, same_stem_bar, src_doc, 1)
+        _replace_bar_with_empty_rest(master_doc, 1, same_stem_bar, 4.0)
+        _replace_bar_with_empty_rest(master_doc, 0, cross_stem_bar, 4.0)
+        # Shift one pitch on extra_idx at cross_stem_bar so it is distinct from Rhythm (T1), not a duplicate!
+        ex_first = next(n for n in master_doc.get_track_notes(extra_idx) if n.bar_index == cross_stem_bar and not n.muted)
+        df = 2 if ex_first.fret <= 18 else -2
+        master_doc.apply_note_pitch_updates(
+            [NotePitchUpdate(ex_first.occurrence_key, ex_first.midi + df, ex_first.string_idx, ex_first.fret + df)],
+            track_idx=extra_idx,
+        )
+        # Keep all other extra_idx bars empty so only our two test bars fold
+        for bi in range(master_doc.num_bars):
+            if bi not in (same_stem_bar, cross_stem_bar):
+                _replace_bar_with_empty_rest(master_doc, extra_idx, bi, 4.0)
+        master_doc._reindex()
+
+        crep = condense_guitar_layers(master_doc, 0, 1, [extra_idx])
+        assert same_stem_bar in crep.folded_rhythm_bar_indices
+        assert same_stem_bar not in crep.cross_folded_rhythm_bar_indices
+        assert cross_stem_bar in crep.folded_lead_bar_indices
+        assert cross_stem_bar in crep.cross_folded_lead_bar_indices
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_analyze_track_ergonomics_reflects_latest_hardening_and_arpeggio_open_pedal(self) -> None:
+        from typer.testing import CliRunner
+        from ai_tab_refiner.cli import app
+        from ai_tab_refiner.fretboard import (
+            _enumerate_arpeggio_cell_grips,
+            analyze_track_ergonomics,
+            is_open_bass_pedal_voicing,
+            is_upper_f_shape_inversion,
+            optimize_track,
+        )
+
+        # 1. Shared voicing exemptions (open-D pedal upper triad x-x-0-11-10-10 & upper F-shape x-x-7-6-5-5)
+        assert is_open_bass_pedal_voicing([(2, 0), (3, 11), (4, 10), (5, 10)])
+        assert is_open_bass_pedal_voicing([(2, 0), (3, 11), (4, 10), (5, 10), (4, 10), (3, 11)])
+        assert not is_open_bass_pedal_voicing([(1, 0), (2, 7)])  # 1 fretted string -> clash, not upper triad!
+        assert not is_open_bass_pedal_voicing([(0, 0), (4, 10), (5, 10)])  # 3-string pedal gap -> clash!
+        assert is_upper_f_shape_inversion(s_lo=2, f_lo=7, f_hi=5, span=2)
+        assert not is_upper_f_shape_inversion(s_lo=0, f_lo=13, f_hi=10, span=3)
+
+        from ai_tab_refiner.fretboard import is_index_rooted_barre
+
+        assert is_index_rooted_barre([(0, 1), (1, 3), (2, 3), (3, 2), (4, 1), (5, 1)], min_f=1, span=2)
+        assert is_index_rooted_barre([(1, 10), (2, 12), (3, 10), (4, 11), (5, 10)], min_f=10, span=2)
+        assert not is_index_rooted_barre([(0, 13), (1, 12), (2, 10), (3, 10)], min_f=10, span=3)
+
+        # 2. Arpeggiated open-D drone triad (D3=50, F#4=66, A4=69, D5=74) is allowed in standalone cell grips
+        tuning = (40, 45, 50, 55, 59, 64)
+        arp_grips = _enumerate_arpeggio_cell_grips(
+            [50, 66, 69, 74],
+            tuning=tuning,
+            capo=0,
+            max_fret=22,
+            max_span=4,
+            open_position_max_fret=4.5,
+        )
+        assert {50: (2, 0), 66: (3, 11), 69: (4, 10), 74: (5, 10)} in arp_grips
+
+        # 3. Analyzer detects raw defects before optimization and confirms reduction after optimization
+        doc = GPDocument.load(WORKSPACE_GP)
+        before_rep = analyze_track_ergonomics(doc, 0)
+        opt_res = optimize_track(doc, 0)
+        doc.apply_fingering_updates(opt_res.updates, track_idx=0)
+        after_rep = analyze_track_ergonomics(doc, 0)
+        assert after_rep.hard_defect_count <= before_rep.hard_defect_count
+        assert after_rep.total_fret_travel < before_rep.total_fret_travel
+        assert len(after_rep.open_string_bends) == 0
+        assert len(after_rep.broken_ties) == 0
+        assert len(after_rep.tuning_midi_violations) == 0
+
+        # 4. CLI `inspect --ergonomics` renders the analyzer table cleanly
+        runner = CliRunner()
+        res = runner.invoke(app, ["inspect", str(WORKSPACE_GP), "--ergonomics"])
+        assert res.exit_code == 0
+        assert "Fretboard Ergonomics" in res.output

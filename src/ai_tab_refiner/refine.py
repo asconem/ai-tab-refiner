@@ -478,6 +478,20 @@ def propose_refinements(
                     bar_tab_pcs[bt.bar_index].add(nn.midi % 12)
                     bar_target_notes[bt.bar_index].append(nn)
 
+    is_bass_track = (
+        "bass" in track.instrument_type.lower()
+        or "bass" in track.name.lower()
+        or (bool(track.tuning) and min(track.tuning) < 36)
+    )
+    bass_fill_max_midi: int | None = None
+    if is_bass_track:
+        existing_midis = sorted(n.midi for ns in bar_target_notes.values() for n in ns)
+        if existing_midis:
+            p90_midi = existing_midis[int(0.90 * (len(existing_midis) - 1))]
+            bass_fill_max_midi = max(47, p90_midi + 7)
+        else:
+            bass_fill_max_midi = 49
+
     # Precompute CQT-verified bar dominant replacement pitch for low-chroma mismatch bars
     # (catches gross Songsterr AI mistakes like Bar 4's E2/E4 instead of F#4 without touching valid bars)
     bar_cqt_replacement: dict[int, tuple[int, float, float, int]] = {}
@@ -803,11 +817,6 @@ def propose_refinements(
         # --- Pass C: Bend Annotation Insertion ---
         # Skip bass tracks and very low guitar notes (open strings / Low E frets 0-2)
         # where YIN F0 tracking confuses slides or power-chord root changes with string bends.
-        is_bass_track = (
-            "bass" in track.instrument_type.lower()
-            or "bass" in track.name.lower()
-            or (bool(track.tuning) and min(track.tuning) < 36)
-        )
         if (
             cfg.enable_bend_insertion
             and not is_bass_track
@@ -888,6 +897,7 @@ def propose_refinements(
                 for an in audio_by_bar.get(bar_idx, [])
                 if an.confidence >= cfg.min_fill_confidence
                 and min(an.end_sec, win.end_sec) - max(an.start_sec, win.start_sec) >= 0.04
+                and (bass_fill_max_midi is None or an.midi <= bass_fill_max_midi)
             ]
             if len(bar_audio) < cfg.min_fill_notes:
                 continue

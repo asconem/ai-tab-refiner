@@ -557,6 +557,9 @@ def _estimate_bar_waveform_attacks(
     return counts
 
 
+_BAR_FEATURES_CACHE: dict[tuple, dict[int, BarAudioFeatures]] = {}
+
+
 def compute_bar_audio_features(
     guitar_wav: str | Path,
     bar_windows: Sequence[BarWindow],
@@ -567,6 +570,32 @@ def compute_bar_audio_features(
     include_sibling_bleed: bool = True,
 ) -> dict[int, BarAudioFeatures]:
     """Compute per-bar CQT chroma, relative RMS loudness (dB), percussive attack count, and sibling bleed."""
+    wav_p = Path(guitar_wav).resolve()
+    cache_key: tuple | None = None
+    try:
+        st = wav_p.stat()
+        w_sig = (
+            len(bar_windows),
+            round(bar_windows[0].start_sec, 4) if bar_windows else 0.0,
+            round(bar_windows[-1].end_sec, 4) if bar_windows else 0.0,
+            round(bar_windows[len(bar_windows) // 2].start_sec, 4) if bar_windows else 0.0,
+        )
+        cache_key = (
+            str(wav_p),
+            st.st_mtime_ns,
+            st.st_size,
+            w_sig,
+            sr,
+            hop_length,
+            round(edge_trim_sec, 4),
+            include_sibling_bleed,
+        )
+        cached = _BAR_FEATURES_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+    except OSError:
+        cache_key = None
+
     y_g, loaded_sr = librosa.load(str(guitar_wav), sr=sr, mono=True)
     if len(y_g) == 0:
         return {}
@@ -635,6 +664,10 @@ def compute_bar_audio_features(
             bleed_pcs=frozenset(bleed_pcs),
             waveform_attack_count=wav_attacks_by_bar.get(win.bar_index, 0),
         )
+    if cache_key is not None:
+        if len(_BAR_FEATURES_CACHE) >= 32:
+            _BAR_FEATURES_CACHE.pop(next(iter(_BAR_FEATURES_CACHE)))
+        _BAR_FEATURES_CACHE[cache_key] = dict(features)
     return features
 
 

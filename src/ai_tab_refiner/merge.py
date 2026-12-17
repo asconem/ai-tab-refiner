@@ -22,9 +22,10 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from lxml import etree
+import numpy as np
 
 from ai_tab_refiner.ears import AuditReport, BarWindow, load_bar_windows
 from ai_tab_refiner.gp_io import GPDocument, NoteRecord
@@ -273,11 +274,12 @@ def _can_bar_map_transplant(
     if good_matches / len(master_windows) < 0.80:
         return None
 
-    # Fill any tiny unmapped edge bar (e.g. final fadeout bar) by clamping to nearest source bar
-    max_src = len(s_bars) - 1
+    # Fill any tiny unmapped edge/time-sig-mismatch bar: use -1 sentinel so `_exact_transplant_track`
+    # writes a clean rest bar with the exact MasterBar time signature rather than copying a
+    # mismatched-time-signature (e.g. trailing blank 4/4) bar into a 5/4 MasterBar.
     for mw in master_windows:
         if mw.bar_index not in mapping:
-            mapping[mw.bar_index] = min(max_src, mw.bar_index)
+            mapping[mw.bar_index] = -1
     return mapping
 
 
@@ -397,16 +399,72 @@ def _exact_transplant_track(
         bars_container.append(cloned)
         return new_id
 
-    src_mbs = src_doc.root.findall("MasterBars/MasterBar")
+    target_track = master_doc.get_track(target_track_idx)
+    target_clef = "F4" if "bass" in target_track.instrument_type.lower() else "G2"
     master_mbs = master_doc.root.findall("MasterBars/MasterBar")
+    if master_mbs:
+        first_toks = (master_mbs[0].findtext("Bars") or "").split()
+        if target_track_idx < len(first_toks):
+            orig_b = master_doc._bars_by_id.get(int(first_toks[target_track_idx]))
+            if orig_b is not None and (orig_b.findtext("Clef") or "").strip():
+                target_clef = (orig_b.findtext("Clef") or target_clef).strip()
+
+    def make_empty_bar(bar_quarters: float) -> int:
+        nonlocal next_bar_id, next_voice_id, next_beat_id, next_rhythm_id
+        valid_chunks = (4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.25)
+        chunks: list[float] = []
+        rem = max(0.25, bar_quarters)
+        while rem > 1e-4:
+            ch = next((c for c in valid_chunks if c <= rem + 1e-4), 0.25)
+            chunks.append(ch)
+            rem -= ch
+        beat_ids: list[int] = []
+        for ch_q in chunks:
+            master_doc._rhythms_by_id  # keep rhythm lookup synced before creating rhythm
+            rid = master_doc._get_or_create_rhythm(ch_q)
+            next_rhythm_id = max(next_rhythm_id, rid + 1)
+            bid = next_beat_id
+            next_beat_id += 1
+            beat_el = etree.SubElement(beats_container, "Beat", id=str(bid))
+            etree.SubElement(beat_el, "Rhythm", ref=str(rid))
+            b_props = etree.SubElement(beat_el, "Properties")
+            for pname in ("PrimaryPickupVolume", "PrimaryPickupTone"):
+                bp = etree.SubElement(b_props, "Property", name=pname)
+                bf = etree.SubElement(bp, "Float")
+                bf.text = "0.500000"
+            d_el = etree.SubElement(beat_el, "Dynamic")
+            d_el.text = "F"
+            beat_el.tail = "\n    "
+            beat_ids.append(bid)
+        vid = next_voice_id
+        next_voice_id += 1
+        v_el = etree.SubElement(voices_container, "Voice", id=str(vid))
+        b_list_el = etree.SubElement(v_el, "Beats")
+        b_list_el.text = " ".join(str(x) for x in beat_ids)
+        v_el.tail = "\n    "
+        bar_id = next_bar_id
+        next_bar_id += 1
+        bar_el = etree.SubElement(bars_container, "Bar", id=str(bar_id))
+        clef_el = etree.SubElement(bar_el, "Clef")
+        clef_el.text = target_clef
+        v_list_el = etree.SubElement(bar_el, "Voices")
+        v_list_el.text = f"{vid} -1 -1 -1"
+        bar_el.tail = "\n    "
+        return bar_id
+
+    src_mbs = src_doc.root.findall("MasterBars/MasterBar")
     if bar_index_map is None:
         assert len(src_mbs) == len(master_mbs)
 
+    master_bar_q = {b.bar_index: b.quarter_length for b in master_doc.get_master_bars()}
     for m_idx, m_mb in enumerate(master_mbs):
         s_idx = bar_index_map[m_idx] if bar_index_map is not None else m_idx
-        s_mb = src_mbs[s_idx]
-        src_bar_id = int((s_mb.findtext("Bars") or "").split()[src_track_idx])
-        new_bar_id = map_bar(src_bar_id)
+        if s_idx < 0:
+            new_bar_id = make_empty_bar(master_bar_q.get(m_idx, 4.0))
+        else:
+            s_mb = src_mbs[s_idx]
+            src_bar_id = int((s_mb.findtext("Bars") or "").split()[src_track_idx])
+            new_bar_id = map_bar(src_bar_id)
         m_bars_el = m_mb.find("Bars")
         assert m_bars_el is not None and m_bars_el.text is not None
         m_bar_ids = [int(x) for x in m_bars_el.text.split()]
@@ -503,6 +561,8 @@ def _regrid_transplant_track(
     src_track_idx: int,
     master_windows: Sequence[BarWindow],
     src_windows: Sequence[BarWindow],
+    *,
+    only_bar_indices: set[int] | None = None,
 ) -> int:
     """Project `src_track_idx` notes via exact audio timestamps onto `master_doc`'s bar/16th-note grid."""
     src_win_by_bar = {w.bar_index: w for w in src_windows}
@@ -615,6 +675,10 @@ def _regrid_transplant_track(
 
     prev_bar_tail_notes: dict[tuple[int, int, int], etree._Element] = {}
     for bar_idx, m_mb in enumerate(master_mbs):
+        if only_bar_indices is not None:
+            if bar_idx not in only_bar_indices or not slot_map.get(bar_idx):
+                prev_bar_tail_notes = {}
+                continue
         bar_q = master_bar_q.get(bar_idx, 4.0)
         n_slots = max(1, int(round(bar_q / grid_step)))
         bar_slots = slot_map.get(bar_idx, {})
@@ -737,6 +801,8 @@ def _regrid_transplant_track(
         m_bars_el.text = " ".join(str(x) for x in m_bar_ids)
 
     master_doc._reindex()
+    if only_bar_indices is not None:
+        _sanitize_dangling_ties(master_doc, target_track_idx)
     return len(master_doc.get_track_notes(target_track_idx))
 
 
@@ -755,25 +821,142 @@ def merge_stem_tracks(
     result = MergeResult(master_gp=str(master_path))
 
     master_windows_cache: list[BarWindow] | None = None
+    master_meta_cache: dict[str, Any] = {}
 
-    def get_windows(doc: GPDocument, gp_file: Path, override_audio: Path | None = None) -> list[BarWindow]:
+    def _median_doc_bpm(doc: GPDocument) -> float:
+        tempos = [t.quarter_bpm for t in doc.get_tempo_automations() if t.quarter_bpm > 0]
+        if not tempos:
+            return 120.0
+        tempos.sort()
+        return float(tempos[len(tempos) // 2])
+
+    def _symbolic_master_locked_windows(
+        m_doc: GPDocument,
+        s_doc: GPDocument,
+        m_wins: Sequence[BarWindow],
+    ) -> list[BarWindow] | None:
+        """Align `s_doc` symbolically onto `m_doc` via quarter-note chroma + drum correlation.
+
+        Used as a rescue fallback when `score-alignment.js` collapses on a 1-chord drone
+        (low confidence + large tempo_ratio divergence despite matching written BPMs).
+        """
+        if not m_wins or m_doc.num_bars == 0 or s_doc.num_bars == 0:
+            return None
+
+        def _quarter_feats(doc: GPDocument) -> tuple[np.ndarray, list[float]]:
+            mbs = doc.get_master_bars()
+            q_starts: list[float] = []
+            acc = 0.0
+            for mb in mbs:
+                q_starts.append(acc)
+                acc += mb.quarter_length
+            n_q = max(2, int(np.ceil(acc)) + 1)
+            feats = np.zeros((n_q, 15), dtype=np.float64)
+            for tr in doc.list_tracks():
+                if not tr.is_fretted and not tr.is_percussion:
+                    continue
+                cur_b = -1
+                cur_q = 0.0
+                for bt in doc.get_track_beats(tr.track_index, voice_slot=0, include_rests=True):
+                    if bt.bar_index != cur_b:
+                        cur_b = bt.bar_index
+                        cur_q = 0.0
+                    q0 = int(round(q_starts[cur_b] + cur_q))
+                    q1 = max(q0 + 1, int(round(q_starts[cur_b] + cur_q + bt.duration_quarters)))
+                    if bt.notes:
+                        for q in range(max(0, q0), min(n_q, q1)):
+                            if tr.is_percussion:
+                                for n in bt.notes:
+                                    p = n.fret if n.fret > 0 else n.midi
+                                    feats[q, 14] = 1.0
+                                    if p in (35, 36):
+                                        feats[q, 12] = 1.0
+                                    elif p in (38, 40, 37):
+                                        feats[q, 13] = 1.0
+                            else:
+                                for n in bt.notes:
+                                    if not n.muted:
+                                        feats[q, n.midi % 12] += 1.0
+                    cur_q += bt.duration_quarters
+            c_norm = np.linalg.norm(feats[:, :12], axis=1, keepdims=True)
+            feats[:, :12] = np.where(c_norm > 1e-6, feats[:, :12] / np.maximum(c_norm, 1e-6), 0.0)
+            return feats, q_starts
+
+        mf, _ = _quarter_feats(m_doc)
+        sf, s_qs = _quarter_feats(s_doc)
+        best_lag: int | None = None
+        best_score = -1e9
+        for lag in range(-60, 61):
+            s0 = max(0, -lag)
+            s1 = min(len(sf), len(mf) - lag)
+            if s1 - s0 < 40:
+                continue
+            s_sub = sf[s0:s1]
+            m_sub = mf[s0 + lag : s1 + lag]
+            c_sim = float(np.sum(s_sub[:, :12] * m_sub[:, :12])) / (s1 - s0)
+            d_sim = float(np.sum(s_sub[:, 12:] * m_sub[:, 12:])) / (s1 - s0)
+            d_env = float(np.mean(s_sub[:, 14] == m_sub[:, 14]))
+            sc = c_sim + 0.8 * d_sim + 0.8 * d_env
+            if sc > best_score:
+                best_score = sc
+                best_lag = lag
+        if best_lag is None:
+            return None
+
+        m_q_knots = [0.0]
+        m_t_knots = [m_wins[0].start_sec]
+        for mb, w in zip(m_doc.get_master_bars(), m_wins):
+            m_q_knots.append(m_q_knots[-1] + mb.quarter_length)
+            m_t_knots.append(w.end_sec)
+
+        def _q_to_sec(qv: float) -> float:
+            if qv <= m_q_knots[0]:
+                sl = (m_t_knots[1] - m_t_knots[0]) / max(1e-6, m_q_knots[1] - m_q_knots[0])
+                return max(0.0, m_t_knots[0] + (qv - m_q_knots[0]) * sl)
+            if qv >= m_q_knots[-1]:
+                sl = (m_t_knots[-1] - m_t_knots[-2]) / max(1e-6, m_q_knots[-1] - m_q_knots[-2])
+                return m_t_knots[-1] + (qv - m_q_knots[-1]) * sl
+            return float(np.interp(qv, m_q_knots, m_t_knots))
+
+        locked: list[BarWindow] = []
+        for b_idx, mb in enumerate(s_doc.get_master_bars()):
+            qs = s_qs[b_idx] + best_lag
+            qe = qs + mb.quarter_length
+            t0 = round(_q_to_sec(qs), 4)
+            t1 = round(max(t0 + 0.05, _q_to_sec(qe)), 4)
+            locked.append(BarWindow(bar_index=b_idx, start_sec=t0, end_sec=t1))
+        return locked
+
+    def get_windows(
+        doc: GPDocument,
+        gp_file: Path,
+        override_audio: Path | None = None,
+        *,
+        is_master: bool = False,
+    ) -> tuple[list[BarWindow], dict[str, Any]]:
         use_audio = override_audio if override_audio is not None else audio_path
         if use_audio is not None and songsterr_runner_dir is not None:
-            sync_p, _ = generate_sync_map_with_songsterr_runner(
+            sync_p, meta = generate_sync_map_with_songsterr_runner(
                 gp_file,
                 use_audio,
                 songsterr_runner_dir,
                 cache_dir=cache_dir,
             )
-            return load_bar_windows(sync_p, num_bars=doc.num_bars)
-        return load_bar_windows(
-            None,
-            num_bars=doc.num_bars,
-            default_bpm=None,
-            master_bars=doc.get_master_bars(),
-            tempo_events=doc.get_tempo_automations(),
+            if is_master:
+                master_meta_cache.update(meta)
+            return load_bar_windows(sync_p, num_bars=doc.num_bars), meta
+        return (
+            load_bar_windows(
+                None,
+                num_bars=doc.num_bars,
+                default_bpm=None,
+                master_bars=doc.get_master_bars(),
+                tempo_events=doc.get_tempo_automations(),
+            ),
+            {},
         )
 
+    m_bpm = _median_doc_bpm(master_doc)
     for spec in specs:
         src_doc = GPDocument.load(spec.source_gp)
         src_idx = _resolve_source_track_idx(src_doc, spec.source_track_idx)
@@ -793,8 +976,19 @@ def merge_stem_tracks(
             mode = "exact_transplant"
         else:
             if master_windows_cache is None:
-                master_windows_cache = get_windows(master_doc, master_path)
-            src_windows = get_windows(src_doc, spec.source_gp, override_audio=spec.align_audio)
+                master_windows_cache, _ = get_windows(master_doc, master_path, is_master=True)
+            src_windows, src_meta = get_windows(src_doc, spec.source_gp, override_audio=spec.align_audio)
+            s_bpm = _median_doc_bpm(src_doc)
+            bpm_ratio = s_bpm / max(1.0, m_bpm)
+            m_tr = float(master_meta_cache.get("tempo_ratio") or 1.0)
+            s_tr = float(src_meta.get("tempo_ratio") or m_tr)
+            s_conf = float(src_meta.get("confidence") or 99.0)
+            # Rescue 1-chord drone stems where DTW railed onto a metric alias (e.g. 4/5 = 0.766)
+            # with weak confidence despite sharing Master's written BPM.
+            if 0.88 <= bpm_ratio <= 1.14 and s_conf < 1.8 and abs(s_tr - m_tr) >= 0.12:
+                locked_wins = _symbolic_master_locked_windows(master_doc, src_doc, master_windows_cache)
+                if locked_wins is not None:
+                    src_windows = locked_wins
             bar_map = (
                 None
                 if force_regrid
@@ -804,6 +998,17 @@ def merge_stem_tracks(
                 notes_count = _exact_transplant_track(
                     master_doc, tgt_idx, src_doc, src_idx, bar_index_map=bar_map
                 )
+                unmapped_bars = {m_i for m_i, s_i in bar_map.items() if s_i < 0}
+                if unmapped_bars and master_windows_cache and src_windows:
+                    notes_count = _regrid_transplant_track(
+                        master_doc,
+                        tgt_idx,
+                        src_doc,
+                        src_idx,
+                        master_windows=master_windows_cache,
+                        src_windows=src_windows,
+                        only_bar_indices=unmapped_bars,
+                    )
                 mode = "bar_mapped_transplant"
             else:
                 notes_count = _regrid_transplant_track(
@@ -852,9 +1057,12 @@ class CondenseReport:
     dropped_duplicate_bars: int = 0
     dropped_third_layer_bars: int = 0
     dropped_silent_lead_bars: int = 0
+    dropped_silent_rhythm_bars: int = 0
     preserved_master_articulation_bars: int = 0
     folded_lead_bar_indices: set[int] = field(default_factory=set)
     folded_rhythm_bar_indices: set[int] = field(default_factory=set)
+    cross_folded_lead_bar_indices: set[int] = field(default_factory=set)
+    cross_folded_rhythm_bar_indices: set[int] = field(default_factory=set)
 
 
 def remove_track(doc: GPDocument, track_idx: int) -> str:
@@ -1021,6 +1229,7 @@ def condense_guitar_layers(
     original_master_doc: GPDocument | None = None,
     preserve_master_articulations: bool = True,
     lead_bar_rms_db: dict[int, float] | None = None,
+    rhythm_bar_rms_db: dict[int, float] | None = None,
 ) -> CondenseReport:
     """Fold secondary guitar layers back into a clean 2-guitar `(lead, rhythm)` layout.
 
@@ -1058,10 +1267,24 @@ def condense_guitar_layers(
             and lead_track_idx < len(original_master_doc.list_tracks())
             else {}
         )
+        orig_rhy_by_bar = (
+            notes_by_bar(original_master_doc, rhythm_track_idx)
+            if original_master_doc is not None
+            and original_master_doc.num_bars == doc.num_bars
+            and rhythm_track_idx < len(original_master_doc.list_tracks())
+            else {}
+        )
+        active_key_bars: set[int] = set()
+        for t_info in doc.list_tracks():
+            if t_info.is_keyboard:
+                active_key_bars.update(notes_by_bar(doc, t_info.track_index).keys())
         master_mbs = doc.root.findall("MasterBars/MasterBar")
 
         for extra_idx in extra_list:
             extra_info = doc.get_track(extra_idx)
+            extra_name_l = extra_info.name.lower()
+            is_rhythm_extra = "rhythm" in extra_name_l or "rhy" in extra_name_l
+            is_lead_extra = "lead" in extra_name_l or "solo" in extra_name_l
             extra_by_bar = notes_by_bar(doc, extra_idx)
             same_lead_tuning = (extra_info.tuning == lead_info.tuning and extra_info.capo == lead_info.capo)
             same_rhy_tuning = (extra_info.tuning == rhy_info.tuning and extra_info.capo == rhy_info.capo)
@@ -1078,43 +1301,98 @@ def condense_guitar_layers(
                 r_midis = {n.midi for n in r_notes}
 
                 # 1. Drop pure duplicates / strict subsets of an already-active guitar track
+                # (Never drop a Rhythm secondary-layer bar as `is_dup_lead` when Rhythm's own slot
+                # is empty and audible — two guitars often play unison riffs/drones together!)
+                filling_own_empty_rhythm = (
+                    is_rhythm_extra
+                    and not r_notes
+                    and same_rhy_tuning
+                    and (rhythm_bar_rms_db is None or rhythm_bar_rms_db.get(bar_idx, 0.0) >= -30.0)
+                )
                 is_dup_rhy = bool(r_midis) and (ex_midis <= r_midis)
-                is_dup_lead = bool(l_midis) and (
+                is_dup_lead = (not filling_own_empty_rhythm) and bool(l_midis) and (
                     (ex_midis <= l_midis)
                     or (bool(r_midis) and len(ex_midis & l_midis) / max(1, len(ex_midis)) >= 0.80)
                 )
-                if is_dup_rhy or is_dup_lead:
+                # Also drop secondary-layer 4+ note block rhythm chords whose pitch classes
+                # purely duplicate Rhythm during active Piano/Keys sections where Lead is empty.
+                ex_beat_poly: dict[tuple[int, int, int], int] = defaultdict(int)
+                for n in ex_notes:
+                    ex_beat_poly[n.occurrence_key[:3]] += 1
+                ex_pcs = {n.midi % 12 for n in ex_notes}
+                r_union_pcs = {n.midi % 12 for n in r_notes} | {
+                    n.midi % 12 for n in orig_rhy_by_bar.get(bar_idx, [])
+                }
+                is_dup_keys_rhy_chord = (
+                    not l_notes
+                    and bool(r_notes)
+                    and bar_idx in active_key_bars
+                    and not orig_lead_by_bar.get(bar_idx)
+                    and max(ex_beat_poly.values(), default=0) >= 4
+                    and bool(r_union_pcs)
+                    and (ex_pcs <= r_union_pcs)
+                )
+                if is_dup_rhy or is_dup_lead or is_dup_keys_rhy_chord:
                     report.dropped_duplicate_bars += 1
                     continue
 
-                # 1b. If Lead solo stem is dead silent (< -30 dB) AND original Master Lead also rested
-                # while Rhythm is already playing, do NOT dump split Rhythm chord tones onto silent Lead.
-                if (
-                    not l_notes
-                    and bool(r_notes)
-                    and lead_bar_rms_db is not None
-                    and lead_bar_rms_db.get(bar_idx, 0.0) < -30.0
-                    and not orig_lead_by_bar.get(bar_idx)
-                ):
-                    report.dropped_silent_lead_bars += 1
-                    continue
-
-                # 2. Fold non-overlapping bar into the empty guitar slot
+                # 2. Fold non-overlapping bar respecting source-stem affinity and silent-stem guards
                 dest_idx: int | None = None
-                if not l_notes and same_lead_tuning:
-                    dest_idx = lead_track_idx
-                    lead_by_bar[bar_idx] = ex_notes
-                    report.folded_to_lead_bars += 1
-                    report.folded_lead_bar_indices.add(bar_idx)
-                elif not r_notes and same_rhy_tuning:
-                    dest_idx = rhythm_track_idx
-                    rhy_by_bar[bar_idx] = ex_notes
-                    report.folded_to_rhythm_bars += 1
-                    report.folded_rhythm_bar_indices.add(bar_idx)
+                if is_rhythm_extra:
+                    if not r_notes and same_rhy_tuning:
+                        dest_idx = rhythm_track_idx
+                        rhy_by_bar[bar_idx] = ex_notes
+                        report.folded_to_rhythm_bars += 1
+                        report.folded_rhythm_bar_indices.add(bar_idx)
+                        if is_lead_extra:
+                            report.cross_folded_rhythm_bar_indices.add(bar_idx)
+                    elif not l_notes and same_lead_tuning:
+                        # Never cross-fold a Rhythm secondary layer onto a < -30 dB silent Lead bar
+                        if lead_bar_rms_db is not None and lead_bar_rms_db.get(bar_idx, 0.0) < -30.0:
+                            report.dropped_silent_lead_bars += 1
+                            continue
+                        dest_idx = lead_track_idx
+                        lead_by_bar[bar_idx] = ex_notes
+                        report.folded_to_lead_bars += 1
+                        report.folded_lead_bar_indices.add(bar_idx)
+                        report.cross_folded_lead_bar_indices.add(bar_idx)
+                    else:
+                        report.dropped_third_layer_bars += 1
+                        continue
                 else:
-                    # Both Lead and Rhythm already play distinct parts on this bar (3rd studio overdub)
-                    report.dropped_third_layer_bars += 1
-                    continue
+                    if not l_notes and same_lead_tuning:
+                        if (
+                            bool(r_notes)
+                            and lead_bar_rms_db is not None
+                            and lead_bar_rms_db.get(bar_idx, 0.0) < -30.0
+                            and not orig_lead_by_bar.get(bar_idx)
+                        ):
+                            report.dropped_silent_lead_bars += 1
+                            continue
+                        dest_idx = lead_track_idx
+                        lead_by_bar[bar_idx] = ex_notes
+                        report.folded_to_lead_bars += 1
+                        report.folded_lead_bar_indices.add(bar_idx)
+                        report.cross_folded_lead_bar_indices.add(bar_idx)
+                    elif not r_notes and same_rhy_tuning:
+                        # Never cross-fold a Lead secondary layer onto a < -30 dB silent Rhythm bar
+                        if (
+                            is_lead_extra
+                            and rhythm_bar_rms_db is not None
+                            and rhythm_bar_rms_db.get(bar_idx, 0.0) < -30.0
+                        ):
+                            report.dropped_silent_rhythm_bars += 1
+                            continue
+                        dest_idx = rhythm_track_idx
+                        rhy_by_bar[bar_idx] = ex_notes
+                        report.folded_to_rhythm_bars += 1
+                        report.folded_rhythm_bar_indices.add(bar_idx)
+                        if is_lead_extra:
+                            report.cross_folded_rhythm_bar_indices.add(bar_idx)
+                    else:
+                        # Both Lead and Rhythm already play distinct parts on this bar (3rd studio overdub)
+                        report.dropped_third_layer_bars += 1
+                        continue
 
                 # Transplant unique <Bar id> from extra_idx into dest_idx on MasterBar[bar_idx]
                 m_bars_el = master_mbs[bar_idx].find("Bars")
@@ -1259,7 +1537,7 @@ def recover_empty_bars_from_master(
     master_audit_report: AuditReport,
     *,
     skip_bar_indices: set[int] | None = None,
-    min_master_chroma: float = 0.72,
+    min_master_chroma: float = 0.65,
     recover_degraded: bool = True,
 ) -> list[int]:
     """Recover dropout, onset-collapsed, chord-chattering, or `pitch_mismatch` bars from
@@ -1343,7 +1621,7 @@ def recover_empty_bars_from_master(
             )
             is_pitch_mismatch_win = (
                 "pitch_mismatch" in sb.flags
-                and m_score >= 0.80
+                and m_score >= 0.75
                 and (m_score - s_score) >= 0.22
             )
             eff_m_attacks = max(1, mb.tab_attack_count + mb.tab_muted_attack_count)
@@ -1376,3 +1654,834 @@ def recover_empty_bars_from_master(
             raise RuntimeError(f"Recovered track {target_track_idx} failed tie consistency: {tie_err[:3]}")
 
     return recovered
+
+
+@dataclass
+class SingleGuitarContinuityReport:
+    """Summary of single-guitar track consolidation during 1-guitar + keys sections."""
+
+    lead_track_idx: int
+    rhythm_track_idx: int
+    key_track_indices: list[int] = field(default_factory=list)
+    consolidated_phrases: int = 0
+    moved_lead_to_rhythm_bars: list[int] = field(default_factory=list)
+    moved_rhythm_to_lead_bars: list[int] = field(default_factory=list)
+
+    @property
+    def total_moved_bars(self) -> int:
+        return len(self.moved_lead_to_rhythm_bars) + len(self.moved_rhythm_to_lead_bars)
+
+
+def _replace_bar_with_empty_rest(
+    doc: GPDocument,
+    track_idx: int,
+    bar_idx: int,
+    bar_quarters: float,
+) -> int:
+    """Allocate a fresh, globally unique rest-only `<Bar>`/`<Voice>`/`<Beat>` at `(track_idx, bar_idx)`."""
+    bars_c = doc.root.find("Bars")
+    voices_c = doc.root.find("Voices")
+    beats_c = doc.root.find("Beats")
+    assert bars_c is not None and voices_c is not None and beats_c is not None
+
+    master_mbs = doc.root.findall("MasterBars/MasterBar")
+    mb = master_mbs[bar_idx]
+    m_bars_el = mb.find("Bars")
+    assert m_bars_el is not None and m_bars_el.text is not None
+    m_bar_ids = [int(x) for x in m_bars_el.text.split()]
+
+    old_bar_el = doc._bars_by_id.get(m_bar_ids[track_idx])
+    clef = "G2"
+    if old_bar_el is not None and (old_bar_el.findtext("Clef") or "").strip():
+        clef = (old_bar_el.findtext("Clef") or "G2").strip()
+
+    valid_chunks = (4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.25)
+    chunks: list[float] = []
+    rem = max(0.25, bar_quarters)
+    while rem > 1e-4:
+        ch = next((c for c in valid_chunks if c <= rem + 1e-4), 0.25)
+        chunks.append(ch)
+        rem -= ch
+
+    next_beat_id = max(doc._beats_by_id.keys(), default=-1) + 1
+    next_voice_id = max(doc._voices_by_id.keys(), default=-1) + 1
+    next_bar_id = max(doc._bars_by_id.keys(), default=-1) + 1
+
+    beat_ids: list[int] = []
+    for ch_q in chunks:
+        rid = doc._get_or_create_rhythm(ch_q)
+        bid = next_beat_id
+        next_beat_id += 1
+        beat_el = etree.SubElement(beats_c, "Beat", id=str(bid))
+        etree.SubElement(beat_el, "Rhythm", ref=str(rid))
+        b_props = etree.SubElement(beat_el, "Properties")
+        for pname in ("PrimaryPickupVolume", "PrimaryPickupTone"):
+            bp = etree.SubElement(b_props, "Property", name=pname)
+            bf = etree.SubElement(bp, "Float")
+            bf.text = "0.500000"
+        d_el = etree.SubElement(beat_el, "Dynamic")
+        d_el.text = "F"
+        beat_el.tail = "\n    "
+        doc._beats_by_id[bid] = beat_el
+        beat_ids.append(bid)
+
+    vid = next_voice_id
+    v_el = etree.SubElement(voices_c, "Voice", id=str(vid))
+    b_list_el = etree.SubElement(v_el, "Beats")
+    b_list_el.text = " ".join(str(x) for x in beat_ids)
+    v_el.tail = "\n    "
+    doc._voices_by_id[vid] = v_el
+
+    bar_id = next_bar_id
+    bar_el = etree.SubElement(bars_c, "Bar", id=str(bar_id))
+    clef_el = etree.SubElement(bar_el, "Clef")
+    clef_el.text = clef
+    v_list_el = etree.SubElement(bar_el, "Voices")
+    v_list_el.text = f"{vid} -1 -1 -1"
+    bar_el.tail = "\n    "
+    doc._bars_by_id[bar_id] = bar_el
+
+    m_bar_ids[track_idx] = bar_id
+    m_bars_el.text = " ".join(str(x) for x in m_bar_ids)
+    return bar_id
+
+
+def _move_single_bar_between_tracks(
+    doc: GPDocument,
+    src_track_idx: int,
+    dest_track_idx: int,
+    bar_idx: int,
+    bar_quarters: float,
+) -> None:
+    """Losslessly relocate `bar_idx` from `src_track_idx` to an empty `dest_track_idx` slot."""
+    src_info = doc.get_track(src_track_idx)
+    dest_info = doc.get_track(dest_track_idx)
+    master_mbs = doc.root.findall("MasterBars/MasterBar")
+    mb = master_mbs[bar_idx]
+    old_dest_bar_id = int((mb.findtext("Bars") or "").split()[dest_track_idx])
+    old_dest_bar_el = doc._bars_by_id.get(old_dest_bar_id)
+    dest_clef = (old_dest_bar_el.findtext("Clef") or "").strip() if old_dest_bar_el is not None else ""
+
+    _copy_single_bar_xml(doc, dest_track_idx, bar_idx, doc, src_track_idx)
+
+    new_dest_bar_id = int((mb.findtext("Bars") or "").split()[dest_track_idx])
+    new_dest_bar_el = doc._bars_by_id[new_dest_bar_id]
+    if dest_clef:
+        clef_el = new_dest_bar_el.find("Clef")
+        if clef_el is None:
+            clef_el = etree.SubElement(new_dest_bar_el, "Clef")
+        clef_el.text = dest_clef
+
+    if (
+        src_info.transpose_octave != dest_info.transpose_octave
+        or src_info.transpose_chromatic != dest_info.transpose_chromatic
+    ):
+        for v_tok in (new_dest_bar_el.findtext("Voices") or "").split():
+            vid = int(v_tok)
+            if vid < 0:
+                continue
+            v_el = doc._voices_by_id.get(vid)
+            if v_el is None:
+                continue
+            for b_tok in (v_el.findtext("Beats") or "").split():
+                b_el = doc._beats_by_id.get(int(b_tok))
+                if b_el is None:
+                    continue
+                for n_tok in (b_el.findtext("Notes") or "").split():
+                    n_el = doc._notes_by_id.get(int(n_tok))
+                    if n_el is None:
+                        continue
+                    s_el = n_el.find("Properties/Property[@name='String']/String")
+                    f_el = n_el.find("Properties/Property[@name='Fret']/Fret")
+                    m_el = n_el.find("Properties/Property[@name='Midi']/Number")
+                    if s_el is not None and f_el is not None and m_el is not None:
+                        doc._set_note_pitch(
+                            n_el,
+                            int((m_el.text or "0").strip()),
+                            int((s_el.text or "0").strip()),
+                            int((f_el.text or "0").strip()),
+                            transpose_octave=dest_info.transpose_octave,
+                            transpose_chromatic=dest_info.transpose_chromatic,
+                        )
+
+    _replace_bar_with_empty_rest(doc, src_track_idx, bar_idx, bar_quarters)
+
+
+def consolidate_single_guitar_keys_phrases(
+    doc: GPDocument,
+    lead_track_idx: int,
+    rhythm_track_idx: int,
+    *,
+    min_phrase_bars: int = 4,
+    min_keys_coverage: float = 0.50,
+    max_rest_gap_bars: int = 3,
+) -> SingleGuitarContinuityReport:
+    """Prevent Lead <-> Rhythm ping-pong during 1-guitar + Piano/Keys sections.
+
+    In bands where the second guitarist switches to Piano/Organ/Synth (e.g. Goose, Aqueous),
+    stem separation often splits a single continuous guitar performance across `Lead` and
+    `Rhythm` on mutually-exclusive bars. When Piano/Keys tracks are active across a multi-bar
+    non-overlapping guitar phrase (`min_phrase_bars`, `>= min_keys_coverage`), this pass
+    consolidates the ping-ponging bars onto the dominant guitar track (`Lead` or `Rhythm`)
+    while protecting genuine simultaneous 2-guitar polyphony (`'B'` bars), cross-bar ties,
+    muted rhythm scratches, and short `<= 2`-bar solo tails/pickups bordering 2-guitar sections.
+    """
+    tracks = doc.list_tracks()
+    key_indices = [t.track_index for t in tracks if t.is_keyboard]
+    report = SingleGuitarContinuityReport(
+        lead_track_idx=lead_track_idx,
+        rhythm_track_idx=rhythm_track_idx,
+        key_track_indices=key_indices,
+    )
+    if (
+        not key_indices
+        or lead_track_idx == rhythm_track_idx
+        or lead_track_idx < 0
+        or rhythm_track_idx < 0
+        or lead_track_idx >= len(tracks)
+        or rhythm_track_idx >= len(tracks)
+        or doc.num_bars < min_phrase_bars
+    ):
+        return report
+
+    lead_info = tracks[lead_track_idx]
+    rhy_info = tracks[rhythm_track_idx]
+    if (
+        not lead_info.is_fretted
+        or not rhy_info.is_fretted
+        or "bass" in lead_info.instrument_type.lower()
+        or "bass" in rhy_info.instrument_type.lower()
+        or lead_info.tuning != rhy_info.tuning
+        or lead_info.capo != rhy_info.capo
+    ):
+        return report
+
+    num_bars = doc.num_bars
+    bar_q_map = {b.bar_index: b.quarter_length for b in doc.get_master_bars()}
+
+    # Count all notes (including muted scratches so dead-note bars are never treated as empty)
+    lead_all_cnt: dict[int, int] = defaultdict(int)
+    lead_pitched_cnt: dict[int, int] = defaultdict(int)
+    for n in doc.get_track_notes(lead_track_idx):
+        lead_all_cnt[n.bar_index] += 1
+        if not n.muted:
+            lead_pitched_cnt[n.bar_index] += 1
+
+    rhy_all_cnt: dict[int, int] = defaultdict(int)
+    rhy_pitched_cnt: dict[int, int] = defaultdict(int)
+    for n in doc.get_track_notes(rhythm_track_idx):
+        rhy_all_cnt[n.bar_index] += 1
+        if not n.muted:
+            rhy_pitched_cnt[n.bar_index] += 1
+
+    keys_active: set[int] = set()
+    for kt in key_indices:
+        for n in doc.get_track_notes(kt):
+            if not n.muted:
+                keys_active.add(n.bar_index)
+    if not keys_active:
+        return report
+
+    def cross_bar_ties(tidx: int) -> tuple[set[int], set[int]]:
+        """Return `(tied_from_prev_bars, tied_to_next_bars)` for verified cross-bar ties on `tidx`."""
+        by_bv: dict[tuple[int, int], list] = defaultdict(list)
+        for bt in doc.get_track_beats(tidx, include_rests=True):
+            by_bv[(bt.bar_index, bt.voice_slot)].append(bt)
+        tied_in: set[int] = set()
+        tied_out: set[int] = set()
+        for (b_idx, v_slot), b_list in by_bv.items():
+            if not b_list or b_idx <= 0:
+                continue
+            dest_midis = {n.midi for n in b_list[0].notes if n.tie_destination}
+            if not dest_midis:
+                continue
+            prev_list = by_bv.get((b_idx - 1, v_slot), [])
+            if prev_list and any(n.tie_origin and n.midi in dest_midis for n in prev_list[-1].notes):
+                tied_in.add(b_idx)
+                tied_out.add(b_idx - 1)
+        return tied_in, tied_out
+
+    lead_tied_in, lead_tied_out = cross_bar_ties(lead_track_idx)
+    rhy_tied_in, rhy_tied_out = cross_bar_ties(rhythm_track_idx)
+
+    state: list[str] = []
+    for b in range(num_bars):
+        hl = lead_all_cnt[b] > 0
+        hr = rhy_all_cnt[b] > 0
+        state.append("B" if (hl and hr) else ("L" if hl else ("R" if hr else ".")))
+
+    # 1. Extract maximal contiguous non-'B' windows and trim cross-bar ties connected to 'B' neighbors
+    non_b_windows: list[tuple[int, int]] = []
+    i = 0
+    while i < num_bars:
+        if state[i] == "B":
+            i += 1
+            continue
+        j = i
+        while j < num_bars and state[j] != "B":
+            j += 1
+        w0, w1 = i, j - 1
+        if w0 > 0 and state[w0 - 1] == "B":
+            while w0 <= w1 and (
+                (state[w0] == "L" and w0 in lead_tied_in)
+                or (state[w0] == "R" and w0 in rhy_tied_in)
+            ):
+                w0 += 1
+        if w1 + 1 < num_bars and state[w1 + 1] == "B":
+            while w0 <= w1 and (
+                (state[w1] == "L" and w1 in lead_tied_out)
+                or (state[w1] == "R" and w1 in rhy_tied_out)
+            ):
+                w1 -= 1
+        if w0 <= w1:
+            non_b_windows.append((w0, w1))
+        i = j
+
+    # 2. Split windows across long multi-bar guitar silences (> max_rest_gap_bars)
+    candidate_phrases: list[tuple[int, int]] = []
+    for w0, w1 in non_b_windows:
+        active_in_win = [b for b in range(w0, w1 + 1) if state[b] in ("L", "R")]
+        if len(active_in_win) < min_phrase_bars:
+            continue
+        p_start = active_in_win[0]
+        prev_b = active_in_win[0]
+        for b in active_in_win[1:]:
+            if (b - prev_b - 1) > max_rest_gap_bars:
+                candidate_phrases.append((p_start, prev_b))
+                p_start = b
+            prev_b = b
+        candidate_phrases.append((p_start, prev_b))
+
+    # 3. Consolidate genuine 1-guitar + keys ping-pong phrases onto one consistent track
+    for p0, p1 in candidate_phrases:
+        runs: list[tuple[str, list[int]]] = []
+        for b in range(p0, p1 + 1):
+            st = state[b]
+            if st not in ("L", "R"):
+                continue
+            if not runs or runs[-1][0] != st:
+                runs.append((st, [b]))
+            else:
+                runs[-1][1].append(b)
+
+        if len(runs) < 2:
+            continue
+
+        # Protect short (<= 2 bar) solo overhang/pickup runs directly bordering a 2-guitar 'B' section
+        # on single-switch (2-run) transitions where no ping-pong back occurs.
+        if (
+            len(runs) == 2
+            and runs[0][1][0] > 0
+            and state[runs[0][1][0] - 1] == "B"
+            and len(runs[0][1]) <= 2
+        ):
+            continue
+        if (
+            len(runs) == 2
+            and runs[-1][1][-1] + 1 < num_bars
+            and state[runs[-1][1][-1] + 1] == "B"
+            and len(runs[-1][1]) <= 2
+        ):
+            continue
+
+        l_bars = [b for st, bs in runs if st == "L" for b in bs]
+        r_bars = [b for st, bs in runs if st == "R" for b in bs]
+        active_bars = sorted(l_bars + r_bars)
+        if not l_bars or not r_bars or len(active_bars) < min_phrase_bars:
+            continue
+
+        phrase_keys_cov = sum(1 for b in active_bars if b in keys_active) / len(active_bars)
+        if phrase_keys_cov < min_keys_coverage:
+            continue
+
+        r_weight = (len(r_bars), sum(rhy_pitched_cnt[b] for b in r_bars))
+        l_weight = (len(l_bars), sum(lead_pitched_cnt[b] for b in l_bars))
+        if r_weight >= l_weight:
+            src_st, src_tidx, dest_tidx = "L", lead_track_idx, rhythm_track_idx
+        else:
+            src_st, src_tidx, dest_tidx = "R", rhythm_track_idx, lead_track_idx
+
+        moved_in_phrase: list[int] = []
+        for st, run_bs in runs:
+            if st != src_st:
+                continue
+            # Ensure Piano/Keys is genuinely active during (or immediately framing) this relocated run
+            run_keys_cov = sum(1 for b in run_bs if b in keys_active) / len(run_bs)
+            near_keys = len(run_bs) <= 2 and any(
+                nb in keys_active
+                for nb in range(max(0, run_bs[0] - 1), min(num_bars, run_bs[-1] + 2))
+            )
+            if run_keys_cov < min_keys_coverage and not near_keys:
+                continue
+            # Never split a cross-bar tie extending outside run_bs on src_tidx
+            src_tied_in = lead_tied_in if src_tidx == lead_track_idx else rhy_tied_in
+            src_tied_out = lead_tied_out if src_tidx == lead_track_idx else rhy_tied_out
+            if (run_bs[0] in src_tied_in and (run_bs[0] - 1) not in run_bs) or (
+                run_bs[-1] in src_tied_out and (run_bs[-1] + 1) not in run_bs
+            ):
+                continue
+
+            for bar_idx in run_bs:
+                _move_single_bar_between_tracks(
+                    doc,
+                    src_tidx,
+                    dest_tidx,
+                    bar_idx,
+                    bar_q_map.get(bar_idx, 4.0),
+                )
+                moved_in_phrase.append(bar_idx)
+                if src_st == "L":
+                    report.moved_lead_to_rhythm_bars.append(bar_idx)
+                else:
+                    report.moved_rhythm_to_lead_bars.append(bar_idx)
+
+        if moved_in_phrase:
+            report.consolidated_phrases += 1
+
+    if report.total_moved_bars > 0:
+        doc._reindex()
+        for tidx in (lead_track_idx, rhythm_track_idx):
+            _sanitize_dangling_ties(doc, tidx)
+            inv = doc.verify_tuning_midi_invariance(tidx)
+            if inv:
+                raise RuntimeError(
+                    f"Consolidated guitar track {tidx} failed tuning/MIDI invariance: {inv[:3]}"
+                )
+            tie_err = doc.verify_tie_consistency(tidx)
+            if tie_err:
+                raise RuntimeError(
+                    f"Consolidated guitar track {tidx} failed tie consistency: {tie_err[:3]}"
+                )
+
+    return report
+
+
+@dataclass
+class UnscrambleGuitarsReport:
+    """Summary of 0-credit Moises WAV Lead <-> Rhythm bar routing & silent-bleed cleanup."""
+
+    lead_track_idx: int
+    rhythm_track_idx: int
+    moved_lead_to_rhythm_bars: list[int] = field(default_factory=list)
+    moved_rhythm_to_lead_bars: list[int] = field(default_factory=list)
+    swapped_dual_bars: list[int] = field(default_factory=list)
+    cleared_silent_lead_bars: list[int] = field(default_factory=list)
+    cleared_silent_rhythm_bars: list[int] = field(default_factory=list)
+
+    @property
+    def total_changed_bars(self) -> int:
+        return (
+            len(self.moved_lead_to_rhythm_bars)
+            + len(self.moved_rhythm_to_lead_bars)
+            + len(self.swapped_dual_bars)
+            + len(self.cleared_silent_lead_bars)
+            + len(self.cleared_silent_rhythm_bars)
+        )
+
+
+def _swap_single_bar_between_tracks(
+    doc: GPDocument,
+    tidx_a: int,
+    tidx_b: int,
+    bar_idx: int,
+) -> None:
+    """Losslessly swap `bar_idx` between two matching-tuning tracks while preserving clef & transpose."""
+    info_a = doc.get_track(tidx_a)
+    info_b = doc.get_track(tidx_b)
+    master_mbs = doc.root.findall("MasterBars/MasterBar")
+    mb = master_mbs[bar_idx]
+    m_bars_el = mb.find("Bars")
+    assert m_bars_el is not None and m_bars_el.text is not None
+    bar_ids = [int(x) for x in m_bars_el.text.split()]
+
+    old_a_el = doc._bars_by_id.get(bar_ids[tidx_a])
+    old_b_el = doc._bars_by_id.get(bar_ids[tidx_b])
+    clef_a = (old_a_el.findtext("Clef") or "G2").strip() if old_a_el is not None else "G2"
+    clef_b = (old_b_el.findtext("Clef") or "G2").strip() if old_b_el is not None else "G2"
+
+    # Snapshot both bars into fresh clones so shared <Bar id>s or transpositions never collide
+    tmp_doc = deepcopy(doc)
+    _copy_single_bar_xml(doc, tidx_a, bar_idx, tmp_doc, tidx_b)
+    _copy_single_bar_xml(doc, tidx_b, bar_idx, tmp_doc, tidx_a)
+
+    new_ids = [int(x) for x in (mb.findtext("Bars") or "").split()]
+    for tidx, clef, dst_info, src_info in (
+        (tidx_a, clef_a, info_a, info_b),
+        (tidx_b, clef_b, info_b, info_a),
+    ):
+        new_bar_el = doc._bars_by_id[new_ids[tidx]]
+        c_el = new_bar_el.find("Clef")
+        if c_el is None:
+            c_el = etree.SubElement(new_bar_el, "Clef")
+        c_el.text = clef
+        if (
+            dst_info.transpose_octave != src_info.transpose_octave
+            or dst_info.transpose_chromatic != src_info.transpose_chromatic
+        ):
+            for v_tok in (new_bar_el.findtext("Voices") or "").split():
+                vid = int(v_tok)
+                if vid < 0:
+                    continue
+                v_el = doc._voices_by_id.get(vid)
+                if v_el is None:
+                    continue
+                for b_tok in (v_el.findtext("Beats") or "").split():
+                    b_el = doc._beats_by_id.get(int(b_tok))
+                    if b_el is None:
+                        continue
+                    for n_tok in (b_el.findtext("Notes") or "").split():
+                        n_el = doc._notes_by_id.get(int(n_tok))
+                        if n_el is None:
+                            continue
+                        s_el = n_el.find("Properties/Property[@name='String']/String")
+                        f_el = n_el.find("Properties/Property[@name='Fret']/Fret")
+                        m_el = n_el.find("Properties/Property[@name='Midi']/Number")
+                        if s_el is not None and f_el is not None and m_el is not None:
+                            doc._set_note_pitch(
+                                n_el,
+                                int((m_el.text or "0").strip()),
+                                int((s_el.text or "0").strip()),
+                                int((f_el.text or "0").strip()),
+                                transpose_octave=dst_info.transpose_octave,
+                                transpose_chromatic=dst_info.transpose_chromatic,
+                            )
+
+
+def unscramble_master_guitars_with_stems(
+    doc: GPDocument,
+    lead_track_idx: int,
+    rhythm_track_idx: int,
+    *,
+    lead_wav: str | Path | None = None,
+    rhythm_wav: str | Path | None = None,
+    sync_map_path: str | Path | None = None,
+    cache_dir: str | Path = ".cache",
+    rep_lead_on_lead: AuditReport | None = None,
+    rep_lead_on_rhythm: AuditReport | None = None,
+    rep_rhythm_on_rhythm: AuditReport | None = None,
+    rep_rhythm_on_lead: AuditReport | None = None,
+) -> UnscrambleGuitarsReport:
+    """Use isolated Moises `lead.wav` and `rhythm.wav` stems to un-scramble misrouted
+    full-mix Master GP guitar bars and strip cross-guitar silent bleed for 0 Songsterr credits.
+
+    Preserves 100% of Master GP's native rhythms, HOPOs, slides, bends, and palm mutes while:
+    1. Moving single-guitar bars placed on `Lead` onto empty `Rhythm` when `lead.wav` is quiet
+       and `rhythm.wav` clearly carries the audio (and symmetrically `Rhythm -> Lead`).
+    2. Clearing ghost cross-guitar bleed on `< -32 dB` silent `lead.wav` or `rhythm.wav` bars
+       (rescuing the bar onto the active guitar track first if the silent track held a markedly
+       more accurate transcription than the active track).
+    3. Swapping inverted simultaneous dual-guitar bars when swapping `Lead <-> Rhythm` improves
+       both tracks' CQT chroma similarity by `>= +0.12` each (`>= +0.28` combined).
+    """
+    from ai_tab_refiner.ears import audit_tab_against_audio
+
+    report = UnscrambleGuitarsReport(
+        lead_track_idx=lead_track_idx,
+        rhythm_track_idx=rhythm_track_idx,
+    )
+    tracks = doc.list_tracks()
+    if (
+        lead_track_idx == rhythm_track_idx
+        or lead_track_idx < 0
+        or rhythm_track_idx < 0
+        or lead_track_idx >= len(tracks)
+        or rhythm_track_idx >= len(tracks)
+    ):
+        return report
+
+    lead_info = tracks[lead_track_idx]
+    rhy_info = tracks[rhythm_track_idx]
+    if (
+        not lead_info.is_fretted
+        or not rhy_info.is_fretted
+        or "bass" in lead_info.instrument_type.lower()
+        or "bass" in rhy_info.instrument_type.lower()
+        or lead_info.tuning != rhy_info.tuning
+        or lead_info.capo != rhy_info.capo
+    ):
+        return report
+
+    if (
+        rep_lead_on_lead is None
+        or rep_lead_on_rhythm is None
+        or rep_rhythm_on_rhythm is None
+        or rep_rhythm_on_lead is None
+    ):
+        if lead_wav is None or rhythm_wav is None:
+            raise ValueError("Provide either (lead_wav, rhythm_wav) or all 4 precomputed AuditReports.")
+        lw, rw = Path(lead_wav), Path(rhythm_wav)
+        rep_lead_on_lead = audit_tab_against_audio(
+            doc, None, [lead_track_idx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=lw
+        )
+        rep_lead_on_rhythm = audit_tab_against_audio(
+            doc, None, [lead_track_idx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=rw
+        )
+        rep_rhythm_on_rhythm = audit_tab_against_audio(
+            doc, None, [rhythm_track_idx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=rw
+        )
+        rep_rhythm_on_lead = audit_tab_against_audio(
+            doc, None, [rhythm_track_idx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=lw
+        )
+
+    bar_q_map = {b.bar_index: b.quarter_length for b in doc.get_master_bars()}
+    lead_all_by_bar: dict[int, list[NoteRecord]] = defaultdict(list)
+    lead_pitched_by_bar: dict[int, list[NoteRecord]] = defaultdict(list)
+    for n in doc.get_track_notes(lead_track_idx):
+        lead_all_by_bar[n.bar_index].append(n)
+        if not n.muted:
+            lead_pitched_by_bar[n.bar_index].append(n)
+
+    rhy_all_by_bar: dict[int, list[NoteRecord]] = defaultdict(list)
+    rhy_pitched_by_bar: dict[int, list[NoteRecord]] = defaultdict(list)
+    for n in doc.get_track_notes(rhythm_track_idx):
+        rhy_all_by_bar[n.bar_index].append(n)
+        if not n.muted:
+            rhy_pitched_by_bar[n.bar_index].append(n)
+
+    n_bars = min(
+        doc.num_bars,
+        len(rep_lead_on_lead.bars),
+        len(rep_lead_on_rhythm.bars),
+        len(rep_rhythm_on_rhythm.bars),
+        len(rep_rhythm_on_lead.bars),
+    )
+
+    for b in range(n_bars):
+        bl_l = rep_lead_on_lead.bars[b]
+        bl_r = rep_lead_on_rhythm.bars[b]
+        br_r = rep_rhythm_on_rhythm.bars[b]
+        br_l = rep_rhythm_on_lead.bars[b]
+
+        l_db = bl_l.guitar_db if bl_l.guitar_db is not None else 0.0
+        r_db = br_r.guitar_db if br_r.guitar_db is not None else 0.0
+        c_ll = bl_l.chroma_sim if bl_l.chroma_sim is not None else bl_l.jaccard
+        c_lr = bl_r.chroma_sim if bl_r.chroma_sim is not None else bl_r.jaccard
+        c_rr = br_r.chroma_sim if br_r.chroma_sim is not None else br_r.jaccard
+        c_rl = br_l.chroma_sim if br_l.chroma_sim is not None else br_l.jaccard
+
+        hl = bool(lead_all_by_bar.get(b))
+        hr = bool(rhy_all_by_bar.get(b))
+        hl_p = bool(lead_pitched_by_bar.get(b))
+        hr_p = bool(rhy_pitched_by_bar.get(b))
+        bar_q = bar_q_map.get(b, 4.0)
+
+        if not hl and not hr:
+            continue
+
+        # Case 1: Only Lead has notes, Rhythm is empty
+        if hl and not hr:
+            if (
+                (l_db < -28.0 and r_db >= -24.0 and (c_lr >= 0.58 or bl_r.jaccard >= 0.35 or not hl_p))
+                or (l_db < -18.0 and (r_db - l_db) >= 10.0 and c_lr >= max(0.70, c_ll + 0.10))
+            ):
+                _move_single_bar_between_tracks(doc, lead_track_idx, rhythm_track_idx, b, bar_q)
+                report.moved_lead_to_rhythm_bars.append(b)
+            elif l_db < -36.0 and r_db < -32.0 and "silent_audio_active_tab" in bl_l.flags:
+                _replace_bar_with_empty_rest(doc, lead_track_idx, b, bar_q)
+                report.cleared_silent_lead_bars.append(b)
+            continue
+
+        # Case 2: Only Rhythm has notes, Lead is empty
+        if hr and not hl:
+            if (
+                (r_db < -28.0 and l_db >= -24.0 and (c_rl >= 0.58 or br_l.jaccard >= 0.35 or not hr_p))
+                or (r_db < -18.0 and (l_db - r_db) >= 10.0 and c_rl >= max(0.70, c_rr + 0.10))
+            ):
+                _move_single_bar_between_tracks(doc, rhythm_track_idx, lead_track_idx, b, bar_q)
+                report.moved_rhythm_to_lead_bars.append(b)
+            elif r_db < -36.0 and l_db < -32.0 and "silent_audio_active_tab" in br_r.flags:
+                _replace_bar_with_empty_rest(doc, rhythm_track_idx, b, bar_q)
+                report.cleared_silent_rhythm_bars.append(b)
+            continue
+
+        # Case 3: Both Lead and Rhythm have notes
+        if l_db < -32.0 and r_db >= -24.0:
+            if hl_p and c_lr >= max(0.74, c_rr + 0.18):
+                _move_single_bar_between_tracks(doc, lead_track_idx, rhythm_track_idx, b, bar_q)
+                report.moved_lead_to_rhythm_bars.append(b)
+            else:
+                _replace_bar_with_empty_rest(doc, lead_track_idx, b, bar_q)
+                report.cleared_silent_lead_bars.append(b)
+        elif r_db < -32.0 and l_db >= -24.0:
+            if hr_p and c_rl >= max(0.74, c_ll + 0.18):
+                _move_single_bar_between_tracks(doc, rhythm_track_idx, lead_track_idx, b, bar_q)
+                report.moved_rhythm_to_lead_bars.append(b)
+            else:
+                _replace_bar_with_empty_rest(doc, rhythm_track_idx, b, bar_q)
+                report.cleared_silent_rhythm_bars.append(b)
+        elif l_db < -36.0 and r_db < -36.0:
+            if "silent_audio_active_tab" in bl_l.flags:
+                _replace_bar_with_empty_rest(doc, lead_track_idx, b, bar_q)
+                report.cleared_silent_lead_bars.append(b)
+            if "silent_audio_active_tab" in br_r.flags:
+                _replace_bar_with_empty_rest(doc, rhythm_track_idx, b, bar_q)
+                report.cleared_silent_rhythm_bars.append(b)
+        elif l_db >= -22.0 and r_db >= -22.0 and hl_p and hr_p:
+            l_midis = [n.midi for n in lead_pitched_by_bar[b]]
+            r_midis = [n.midi for n in rhy_pitched_by_bar[b]]
+            if (
+                l_midis != r_midis
+                and c_lr >= c_ll + 0.12
+                and c_rl >= c_rr + 0.12
+                and ((c_lr + c_rl) - (c_ll + c_rr)) >= 0.28
+            ):
+                _swap_single_bar_between_tracks(doc, lead_track_idx, rhythm_track_idx, b)
+                report.swapped_dual_bars.append(b)
+
+    if report.total_changed_bars > 0:
+        doc._reindex()
+        for tidx in (lead_track_idx, rhythm_track_idx):
+            _sanitize_dangling_ties(doc, tidx)
+            inv = doc.verify_tuning_midi_invariance(tidx)
+            if inv:
+                raise RuntimeError(
+                    f"Unscrambled guitar track {tidx} failed tuning/MIDI invariance: {inv[:3]}"
+                )
+            tie_err = doc.verify_tie_consistency(tidx)
+            if tie_err:
+                raise RuntimeError(
+                    f"Unscrambled guitar track {tidx} failed tie consistency: {tie_err[:3]}"
+                )
+
+    return report
+
+
+@dataclass(frozen=True)
+class TrackCreditVerdict:
+    """Per-stem Songsterr AI credit recommendation after 0-credit local Moises cleanup."""
+
+    part: str  # "lead" | "rhythm" | "bass"
+    track_idx: int
+    raw_score: float
+    local_score: float
+    local_cqt: float
+    local_jaccard: float
+    strong_bars: int
+    num_bars: int
+    flagged_bars: int
+    empty_dropout_bars: int
+    masked_dual_guitar_bars: int
+    recommend_upload: bool
+    reason: str
+    youtube_mp4: str = ""
+
+
+@dataclass
+class StemCreditTriageReport:
+    """Full Songsterr AI credit-budget evaluation for a song."""
+
+    num_bars: int
+    verdicts: list[TrackCreditVerdict] = field(default_factory=list)
+
+    @property
+    def recommended_extra_turns(self) -> int:
+        return sum(1 for v in self.verdicts if v.recommend_upload)
+
+    @property
+    def total_song_turns(self) -> int:
+        return 1 + self.recommended_extra_turns
+
+
+def evaluate_stem_credit_triage(
+    raw_reports: Mapping[str, tuple[int, AuditReport]],
+    local_reports: Mapping[str, tuple[int, AuditReport]],
+    *,
+    mp4_by_part: Mapping[str, str] | None = None,
+) -> StemCreditTriageReport:
+    """Decide which Moises stems (if any) earn an extra Songsterr AI credit after 0-credit local cleanup.
+
+    Calibration across jam-band benchmarks (`50` turns/month quota):
+    - **Bass:** Always `SKIP` unless post-local Bass score `< 0.72` and `>= 15` flagged bars
+      (full-mix Songsterr already isolates sub-150 Hz Bass cleanly on the native tempo grid).
+    - **Lead / Rhythm Guitars:** Recommend `+1` turn ONLY when post-local cleanup still leaves
+      meaningful polyphonic dual-guitar masking or low overall fidelity:
+      - `local_score < 0.755`, OR
+      - `empty_dropout_bars >= 12`, OR
+      - (`masked_dual_guitar_bars >= 22` and `local_cqt < 0.82`), OR
+      - (`flagged_bars >= max(22, int(0.08 * num_bars))` and `local_score < 0.785`).
+    """
+    lead_rep = local_reports["lead"][1] if "lead" in local_reports else None
+    rhy_rep = local_reports["rhythm"][1] if "rhythm" in local_reports else None
+    num_bars = next((rep.num_bars for _, rep in local_reports.values()), 0)
+    triage = StemCreditTriageReport(num_bars=num_bars)
+
+    for part in ("lead", "rhythm", "bass"):
+        if part not in local_reports:
+            continue
+        tidx, l_rep = local_reports[part]
+        r_rep = raw_reports.get(part, (tidx, l_rep))[1]
+        raw_sc = score_audit_report(r_rep)
+        loc_sc = score_audit_report(l_rep)
+        cvals = [b.chroma_sim for b in l_rep.bars if b.chroma_sim is not None]
+        loc_cqt = (sum(cvals) / len(cvals)) if cvals else l_rep.mean_jaccard
+        strong = sum(
+            1
+            for b in l_rep.bars
+            if (b.chroma_sim if b.chroma_sim is not None else b.jaccard) >= 0.72 and not b.is_flagged
+        )
+        empty_bars = l_rep.flag_counts.get("empty_tab_active_audio", 0)
+
+        masked_dual = 0
+        if part in ("lead", "rhythm") and lead_rep is not None and rhy_rep is not None:
+            n_b = min(len(l_rep.bars), len(lead_rep.bars), len(rhy_rep.bars))
+            for bi in range(n_b):
+                ldb = lead_rep.bars[bi].guitar_db
+                rdb = rhy_rep.bars[bi].guitar_db
+                if ldb is not None and rdb is not None and ldb >= -18.0 and rdb >= -18.0:
+                    bs = l_rep.bars[bi]
+                    cs = bs.chroma_sim if bs.chroma_sim is not None else bs.jaccard
+                    if bs.is_flagged or cs < 0.68:
+                        masked_dual += 1
+
+        mp4_str = (mp4_by_part or {}).get(part, "")
+        if part == "bass":
+            if loc_sc < 0.72 and l_rep.flagged_count >= 15:
+                rec = True
+                reason = f"Low bass score ({loc_sc:.3f}) with {l_rep.flagged_count} flagged bars"
+            else:
+                rec = False
+                reason = f"SKIP (save 1 turn) — Master+local Bass already strong ({loc_sc:.3f}, {strong}/{l_rep.num_bars} strong)"
+        else:
+            flag_floor = max(22, int(0.08 * max(1, l_rep.num_bars)))
+            if loc_sc < 0.755:
+                rec = True
+                reason = (
+                    f"UPLOAD (+1 turn) — score {loc_sc:.3f} < 0.755 after local cleanup "
+                    f"({masked_dual} dual-gtr masked bars, {l_rep.flagged_count} flags)"
+                )
+            elif empty_bars >= 12:
+                rec = True
+                reason = f"UPLOAD (+1 turn) — {empty_bars} active dropout bars remain empty"
+            elif masked_dual >= 22 and loc_cqt < 0.82:
+                rec = True
+                reason = f"UPLOAD (+1 turn) — {masked_dual} dual-guitar bars masked in full mix (CQT {loc_cqt:.3f})"
+            elif l_rep.flagged_count >= flag_floor and loc_sc < 0.785:
+                rec = True
+                reason = f"UPLOAD (+1 turn) — {l_rep.flagged_count} flagged bars remain (score {loc_sc:.3f})"
+            else:
+                rec = False
+                reason = (
+                    f"SKIP (save 1 turn) — 0-credit local cleanup reached {loc_sc:.3f} "
+                    f"(CQT {loc_cqt:.3f}, {strong}/{l_rep.num_bars} strong)"
+                )
+
+        triage.verdicts.append(
+            TrackCreditVerdict(
+                part=part,
+                track_idx=tidx,
+                raw_score=raw_sc,
+                local_score=loc_sc,
+                local_cqt=round(loc_cqt, 3),
+                local_jaccard=round(l_rep.mean_jaccard, 3),
+                strong_bars=strong,
+                num_bars=l_rep.num_bars,
+                flagged_bars=l_rep.flagged_count,
+                empty_dropout_bars=empty_bars,
+                masked_dual_guitar_bars=masked_dual,
+                recommend_upload=rec,
+                reason=reason,
+                youtube_mp4=mp4_str,
+            )
+        )
+
+    return triage

@@ -17,17 +17,20 @@ from ai_tab_refiner.ears import (
     fetch_youtube_audio,
     parse_track_indices,
 )
-from ai_tab_refiner.fretboard import Voicing, optimize_tracks
+from ai_tab_refiner.fretboard import Voicing, analyze_tracks_ergonomics, optimize_tracks
 from ai_tab_refiner.gp_io import GPDocument, format_tuning
 from ai_tab_refiner.merge import (
     TrackMergeSpec,
     condense_guitar_layers,
+    consolidate_single_guitar_keys_phrases,
+    evaluate_stem_credit_triage,
     merge_stem_tracks,
     parse_append_spec,
     parse_replace_spec,
     recover_empty_bars_from_master,
     restore_track_from_master,
     score_audit_report,
+    unscramble_master_guitars_with_stems,
 )
 from ai_tab_refiner.refine import (
     RefineConfig,
@@ -35,7 +38,7 @@ from ai_tab_refiner.refine import (
     write_refine_diff_markdown,
 )
 from ai_tab_refiner.report import format_timestamp, write_html_report, write_markdown_report
-from ai_tab_refiner.stems import prep_moises_stems
+from ai_tab_refiner.stems import prep_moises_stems, wrap_audio_to_youtube_mp4
 from ai_tab_refiner.sync_bridge import generate_sync_map_with_songsterr_runner
 
 app = typer.Typer(
@@ -53,8 +56,14 @@ def _fmt_voicing(voicing: Voicing) -> str:
 @app.command()
 def inspect(
     gp_file: Path = typer.Argument(..., exists=True, readable=True, help="Path to input .gp file."),
+    ergonomics: bool = typer.Option(
+        False,
+        "--ergonomics",
+        "-e",
+        help="Run hardened fretboard ergonomics & structural defect analysis across all fretted tracks.",
+    ),
 ) -> None:
-    """Inspect tracks, tunings, note counts, and tempo metadata in a .gp file."""
+    """Inspect tracks, tunings, note counts, tempo metadata, and optional fretboard ergonomics in a .gp file."""
     doc = GPDocument.load(gp_file)
     tracks = doc.list_tracks()
     tempos = doc.get_tempo_automations()
@@ -99,6 +108,44 @@ def inspect(
         )
 
     console.print(table)
+
+    if ergonomics:
+        ergo_reports = analyze_tracks_ergonomics(doc)
+        if ergo_reports:
+            etable = Table(title="Fretboard Ergonomics & Structural Analysis", show_lines=False)
+            etable.add_column("Idx", justify="right", style="bold cyan")
+            etable.add_column("Track", style="bold")
+            etable.add_column("Defects", justify="right")
+            etable.add_column("OpenBend", justify="right")
+            etable.add_column("Wide", justify="right")
+            etable.add_column("MultiSkip", justify="right")
+            etable.add_column("DyadSkip", justify="right")
+            etable.add_column("Inverted", justify="right")
+            etable.add_column("OpenHigh", justify="right")
+            etable.add_column("HiWound", justify="right")
+            etable.add_column("Legato/Tie", justify="right")
+            etable.add_column("Jumps>=7f", justify="right", style="dim")
+            etable.add_column("Travel", justify="right", style="cyan")
+            for er in ergo_reports:
+                d_cnt = er.hard_defect_count
+                d_lbl = f"[bold green]{d_cnt}[/bold green]" if d_cnt == 0 else f"[bold yellow]{d_cnt}[/bold yellow]"
+                leg_tie = len(er.broken_legato_transitions) + len(er.broken_ties) + len(er.tuning_midi_violations)
+                etable.add_row(
+                    str(er.track_idx),
+                    er.track_name,
+                    d_lbl,
+                    str(len(er.open_string_bends)),
+                    str(len(er.wide_span_chords)),
+                    str(len(er.multi_string_skip_chords)),
+                    str(len(er.close_dyad_skips)),
+                    str(len(er.inverted_reach_chords)),
+                    str(len(er.open_high_clashes)),
+                    str(len(er.high_wound_chords)),
+                    str(leg_tie),
+                    str(len(er.large_shifts)),
+                    f"{er.total_fret_travel:.1f}",
+                )
+            console.print(etable)
 
 
 @app.command()
@@ -147,6 +194,7 @@ def optimize(
             raise typer.Exit(code=1)
 
     try:
+        ergo_before = analyze_tracks_ergonomics(doc, track_indices, max_fret=max_fret, max_span=max_span)
         results = optimize_tracks(
             doc,
             track_indices,
@@ -154,6 +202,7 @@ def optimize(
             max_span=max_span,
             apply=True,
         )
+        ergo_after = analyze_tracks_ergonomics(doc, track_indices, max_fret=max_fret, max_span=max_span)
     except (IndexError, ValueError) as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
@@ -165,6 +214,8 @@ def optimize(
     total_relocated = sum(r.relocated_notes for r in results)
     total_before = sum(r.total_fret_travel_before for r in results)
     total_after = sum(r.total_fret_travel_after for r in results)
+    defects_before = sum(er.hard_defect_count for er in ergo_before)
+    defects_after = sum(er.hard_defect_count for er in ergo_after)
     travel_delta = total_before - total_after
     travel_pct = (100.0 * travel_delta / total_before) if total_before > 0 else 0.0
     reloc_pct = (100.0 * total_relocated / total_notes) if total_notes else 0.0
@@ -174,6 +225,7 @@ def optimize(
         f"Total relocated notes: [bold green]{total_relocated}[/bold green] / {total_notes} ({reloc_pct:.1f}%)",
         f"Total fret travel: [yellow]{total_before:.1f}[/yellow] -> "
         f"[bold green]{total_after:.1f}[/bold green] (-{travel_delta:.1f} frets, -{travel_pct:.1f}%)",
+        f"Ergonomic defects: [yellow]{defects_before}[/yellow] -> [bold green]{defects_after}[/bold green]",
     ]
     if unhalve_info is not None:
         ob, nb, tcs = unhalve_info
@@ -755,6 +807,294 @@ def merge(
     console.print(table)
 
 
+def _discover_stem_wav_assets(
+    stems_dir: Path,
+    *,
+    auto_prep_if_missing: bool = False,
+) -> tuple[dict[str, Path], dict[str, Path], dict[str, Path]]:
+    """Return `(solo_wav_by_part, anchored_wav_by_part, youtube_mp4_by_part)` from `stems_dir`."""
+    solo_wav_by_part: dict[str, Path] = {}
+    anchored_wav_by_part: dict[str, Path] = {}
+    youtube_mp4_by_part: dict[str, Path] = {}
+
+    manifest_paths = (stems_dir / "prepared" / "stems_manifest.json", stems_dir / "stems_manifest.json")
+    if auto_prep_if_missing and not any(p.exists() for p in manifest_paths):
+        raw_wavs = [p for p in stems_dir.iterdir() if p.is_file() and p.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a"}]
+        if raw_wavs:
+            prep_moises_stems(stems_dir, skip_mp4=True)
+
+    for cand_manifest in manifest_paths:
+        if cand_manifest.exists():
+            mdata = json.loads(cand_manifest.read_text(encoding="utf-8"))
+            for a in mdata.get("assets", []):
+                pkey = a["part"].lower()
+                if a.get("solo_wav") and Path(a["solo_wav"]).exists():
+                    solo_wav_by_part[pkey] = Path(a["solo_wav"])
+                if a.get("anchored_wav") and Path(a["anchored_wav"]).exists():
+                    anchored_wav_by_part[pkey] = Path(a["anchored_wav"])
+                if a.get("youtube_mp4") and Path(a["youtube_mp4"]).exists():
+                    youtube_mp4_by_part[pkey] = Path(a["youtube_mp4"])
+    for wav in stems_dir.glob("*.wav"):
+        wl = wav.stem.lower()
+        if "drum" in wl or "+" in wl:
+            continue
+        for key in ("lead", "rhythm", "bass"):
+            if key in wl and key not in solo_wav_by_part:
+                solo_wav_by_part[key] = wav
+    return solo_wav_by_part, anchored_wav_by_part, youtube_mp4_by_part
+
+
+@app.command()
+def triage(
+    master_gp: Path = typer.Argument(
+        ..., exists=True, readable=True, help="1-turn full-mix Master .gp file from Songsterr AI."
+    ),
+    stems_dir: Path = typer.Option(
+        ...,
+        "--stems-dir",
+        "-d",
+        exists=True,
+        file_okay=False,
+        help="Folder containing Moises stems (Lead Guitars, Rhythm Guitars, Bass, Drums WAVs).",
+    ),
+    audio_file: Optional[Path] = typer.Option(
+        None, "--audio", exists=True, readable=True, help="Optional full-mix master audio file."
+    ),
+    youtube: Optional[str] = typer.Option(
+        None, "--youtube", "-y", help="Optional YouTube URL or video ID for full-mix master audio."
+    ),
+    songsterr_runner: Optional[Path] = typer.Option(
+        None, "--songsterr-runner", help="Path to local songsterr-runner repo for bar alignment."
+    ),
+    out: Optional[Path] = typer.Option(
+        None, "--out", "-o", help="Output 0-extra-credit local refined .gp path."
+    ),
+    auto_unhalve: bool = typer.Option(
+        True,
+        "--auto-unhalve/--no-auto-unhalve",
+        help="Automatically detect half-time AI tempo-octave errors (e.g. 88->176 BPM) and expand the bar grid.",
+    ),
+    build_recommended_mp4s: bool = typer.Option(
+        True,
+        "--mp4/--no-mp4",
+        help="Encode YouTube-ready .mp4 files ONLY for stems that triage recommends spending a credit on.",
+    ),
+    cache_dir: Path = typer.Option(Path(".cache"), "--cache-dir", help="Cache/report directory."),
+) -> None:
+    """0-extra-credit local Moises un-scrambler + cleanup + Songsterr AI credit triage."""
+    import re
+
+    solo_wav_by_part, anchored_wav_by_part, youtube_mp4_by_part = _discover_stem_wav_assets(
+        stems_dir, auto_prep_if_missing=True
+    )
+    if not solo_wav_by_part:
+        console.print(f"[bold red]Error:[/bold red] No Moises stem WAVs found in {stems_dir}")
+        raise typer.Exit(code=1)
+
+    raw_doc = GPDocument.load(master_gp)
+    work_doc = GPDocument.load(master_gp)
+    tracks = work_doc.list_tracks()
+
+    def find_target_track(part: str) -> Optional[int]:
+        p = part.lower()
+        for t in tracks:
+            if not t.is_fretted:
+                continue
+            nl, il = t.name.lower(), t.instrument_type.lower()
+            if p == "lead" and "lead" in nl:
+                return t.track_index
+            if p == "rhythm" and ("rhythm" in nl or "acoustic" in nl):
+                return t.track_index
+            if p == "bass" and ("bass" in nl or "bass" in il):
+                return t.track_index
+        guitars = [t.track_index for t in tracks if t.is_fretted and "bass" not in t.instrument_type.lower()]
+        if p == "lead" and len(guitars) >= 1:
+            return guitars[0]
+        if p == "rhythm" and len(guitars) >= 2:
+            return guitars[1]
+        return None
+
+    yt_video_id: Optional[str] = extract_youtube_video_id(youtube) if youtube is not None else None
+    resolved_audio = audio_file
+    if resolved_audio is None and youtube is not None:
+        resolved_audio = fetch_youtube_audio(youtube, output_dir=cache_dir / "youtube")
+    align_audio = (
+        resolved_audio
+        or anchored_wav_by_part.get("rhythm")
+        or anchored_wav_by_part.get("lead")
+        or next(iter(solo_wav_by_part.values()))
+    )
+
+    sync_map_path: Optional[Path] = None
+    if align_audio is not None and songsterr_runner is not None:
+        sync_map_path, _ = generate_sync_map_with_songsterr_runner(
+            master_gp, align_audio, songsterr_runner, cache_dir=cache_dir
+        )
+
+    lead_idx = find_target_track("lead")
+    rhy_idx = find_target_track("rhythm")
+    bass_idx = find_target_track("bass")
+    idx_by_part = {p: i for p, i in (("lead", lead_idx), ("rhythm", rhy_idx), ("bass", bass_idx)) if i is not None}
+
+    raw_reports = {}
+    for part, tidx in idx_by_part.items():
+        if part in solo_wav_by_part:
+            rep_raw = audit_tab_against_audio(
+                raw_doc, None, [tidx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=solo_wav_by_part[part]
+            )
+            raw_reports[part] = (tidx, rep_raw)
+
+    # 1. Un-scramble Lead <-> Rhythm misrouted bars & strip cross-guitar silent bleed using Moises WAVs
+    unscramble_summary = ""
+    if (
+        lead_idx is not None
+        and rhy_idx is not None
+        and "lead" in solo_wav_by_part
+        and "rhythm" in solo_wav_by_part
+    ):
+        urep = unscramble_master_guitars_with_stems(
+            work_doc,
+            lead_idx,
+            rhy_idx,
+            lead_wav=solo_wav_by_part["lead"],
+            rhythm_wav=solo_wav_by_part["rhythm"],
+            sync_map_path=sync_map_path,
+            cache_dir=cache_dir,
+        )
+        unscramble_summary = (
+            f"0-credit guitar un-scramble: moved {len(urep.moved_lead_to_rhythm_bars)} Lead->Rhythm, "
+            f"{len(urep.moved_rhythm_to_lead_bars)} Rhythm->Lead, swapped {len(urep.swapped_dual_bars)} dual | "
+            f"cleared {len(urep.cleared_silent_lead_bars)} silent-Lead, {len(urep.cleared_silent_rhythm_bars)} silent-Rhythm bleed bars"
+        )
+
+    # 2. Per-stem solo-WAV audio refinement (using per-track context on isolated solo WAVs with -15 dB fill gate)
+    refine_summaries: list[str] = []
+    for part in ("bass", "lead", "rhythm"):
+        tidx = idx_by_part.get(part)
+        solo_wav = solo_wav_by_part.get(part)
+        if tidx is None or solo_wav is None:
+            continue
+        ref_cfg = RefineConfig(min_fill_rms_db=-15.0)
+        ref_res = refine_track_against_audio(
+            work_doc,
+            align_audio,
+            tidx,
+            context_tracks=[tidx],
+            cache_dir=cache_dir,
+            sync_map_path=sync_map_path,
+            config=ref_cfg,
+            apply=True,
+            youtube_video_id=yt_video_id,
+            stem_wav=solo_wav,
+        )
+        diff_md = cache_dir / f"{master_gp.stem}_local_triage_track{tidx}_diff.md"
+        write_refine_diff_markdown(ref_res, diff_md)
+        refine_summaries.append(f"T{tidx} ({part}): {len(ref_res.changes)} fix(es)")
+
+    local_reports = {}
+    for part, tidx in idx_by_part.items():
+        if part in solo_wav_by_part:
+            rep_loc = audit_tab_against_audio(
+                work_doc, None, [tidx], cache_dir=cache_dir, sync_map_path=sync_map_path, stem_wav=solo_wav_by_part[part]
+            )
+            local_reports[part] = (tidx, rep_loc)
+
+    triage_rep = evaluate_stem_credit_triage(
+        raw_reports,
+        local_reports,
+        mp4_by_part={k: str(v) for k, v in youtube_mp4_by_part.items()},
+    )
+
+    # Encode YouTube MP4s ONLY for recommended stems if not already encoded
+    yt_dir = stems_dir / "prepared" / "youtube"
+    raw_slug = re.sub(r"[^a-zA-Z0-9]+", "-", stems_dir.resolve().name).strip("-").lower()
+    generic_dirs = {"moises", "stems", "in", "input", "audio", "wavs", "raw"}
+    slug_prefix = f"{raw_slug}-" if raw_slug and raw_slug not in generic_dirs else ""
+    built_mp4s: dict[str, str] = {}
+    if build_recommended_mp4s:
+        for v in triage_rep.verdicts:
+            if not v.recommend_upload:
+                continue
+            existing = youtube_mp4_by_part.get(v.part)
+            if existing and existing.exists():
+                built_mp4s[v.part] = str(existing)
+                continue
+            src_mix = anchored_wav_by_part.get(v.part) or solo_wav_by_part.get(v.part)
+            if src_mix is not None:
+                part_up = v.part.upper()
+                mp4_out = yt_dir / f"{slug_prefix}{part_up}-drums.mp4"
+                mp4_title = f"{raw_slug} {part_up} drums".strip() if slug_prefix else f"{part_up} drums"
+                wrap_audio_to_youtube_mp4(src_mix, mp4_out, title=mp4_title)
+                built_mp4s[v.part] = str(mp4_out)
+
+    # 3. Un-halve half-time grid (if needed), consolidate 1-guitar+keys phrases, and optimize fretboards
+    unhalve_info = work_doc.auto_unhalve_halftime_grid() if auto_unhalve else None
+    continuity_summary = ""
+    if lead_idx is not None and rhy_idx is not None and lead_idx != rhy_idx:
+        cont_rep = consolidate_single_guitar_keys_phrases(work_doc, lead_idx, rhy_idx)
+        if cont_rep.total_moved_bars > 0:
+            continuity_summary = (
+                f"1-guitar+keys continuity: consolidated {cont_rep.consolidated_phrases} phrase(s) "
+                f"({cont_rep.total_moved_bars} bar(s))"
+            )
+
+    fretted = [t.track_index for t in work_doc.list_tracks() if t.is_fretted]
+    opt_res = optimize_tracks(work_doc, fretted, apply=True) if fretted else []
+    reloc = sum(r.relocated_notes for r in opt_res)
+    tot = sum(r.total_notes for r in opt_res)
+
+    out_path = out if out is not None else master_gp.with_name(f"{master_gp.stem}-moises-local{master_gp.suffix}")
+    work_doc.save(out_path)
+
+    tbl = Table(title="0-Credit Local Moises Cleanup & Songsterr Credit Triage", show_lines=False)
+    tbl.add_column("Part", style="bold cyan")
+    tbl.add_column("Raw Master", justify="right")
+    tbl.add_column("0-Credit Local", justify="right", style="bold green")
+    tbl.add_column("CQT / Jac", justify="right")
+    tbl.add_column("Strong", justify="right")
+    tbl.add_column("Flags (Masked)", justify="right")
+    tbl.add_column("Credit Verdict", style="bold")
+
+    for v in triage_rep.verdicts:
+        verdict_cell = (
+            f"[yellow]UPLOAD (+1 turn)[/yellow] — {v.reason.split('—', 1)[-1].strip()}"
+            if v.recommend_upload
+            else f"[green]SKIP (0 turns)[/green] — {v.reason.split('—', 1)[-1].strip()}"
+        )
+        tbl.add_row(
+            f"{v.part} (T{v.track_idx})",
+            f"{v.raw_score:.3f}",
+            f"{v.local_score:.3f}",
+            f"{v.local_cqt:.3f} / {v.local_jaccard:.3f}",
+            f"{v.strong_bars}/{v.num_bars}",
+            f"{v.flagged_bars} ({v.masked_dual_guitar_bars})",
+            verdict_cell,
+        )
+    console.print(tbl)
+
+    saved_turns = 3 - triage_rep.recommended_extra_turns
+    panel_lines = [
+        f"Saved 1-turn local GP: [bold green]{out_path}[/bold green] "
+        f"(Bars: [cyan]{work_doc.num_bars}[/cyan], Fretboard relocated: [green]{reloc}/{tot}[/green])",
+        f"Recommended Songsterr budget: [bold cyan]{triage_rep.total_song_turns} turn(s) total[/bold cyan] "
+        f"(1 Master + {triage_rep.recommended_extra_turns} stem(s); [bold green]saves {saved_turns}/3 extra stem turns[/bold green])",
+    ]
+    if unhalve_info is not None:
+        ob, nb, tcs = unhalve_info
+        bpm_lbl = ", ".join(f"{o:g}->{n:g} BPM" for o, n in tcs[:3])
+        panel_lines.append(f"Half-time tempo fix: [bold green]{ob} -> {nb} bars[/bold green] ({bpm_lbl})")
+    if unscramble_summary:
+        panel_lines.append(unscramble_summary)
+    if continuity_summary:
+        panel_lines.append(continuity_summary)
+    if refine_summaries:
+        panel_lines.append("Local solo-WAV refine: " + " | ".join(refine_summaries))
+    for part_k, mp4_p in built_mp4s.items():
+        panel_lines.append(f"Ready to upload ({part_k.upper()}): [yellow]{mp4_p}[/yellow]")
+
+    console.print(Panel("\n".join(panel_lines), title="Triage & 0-Credit Local Build Complete", expand=False))
+
+
 @app.command()
 def assemble(
     master_gp: Path = typer.Argument(
@@ -822,46 +1162,78 @@ def assemble(
             return guitars[1]
         return None
 
+    default_out = master_gp.with_name(f"{master_gp.stem}-assembled{master_gp.suffix}")
+    resolved_out = (out if out is not None else default_out).resolve()
     gp_files = sorted(
-        p for p in stems_dir.iterdir()
-        if p.is_file() and p.suffix.lower() == ".gp" and p.resolve() != master_gp.resolve()
+        p
+        for p in stems_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() == ".gp"
+        and p.resolve() not in {master_gp.resolve(), resolved_out}
+        and not p.stem.lower().endswith(("-assembled", "-moises-local", "-optimized", "-refined"))
     )
-    if not gp_files:
-        console.print(f"[bold red]Error:[/bold red] No stem .gp files found in {stems_dir}")
+    solo_wav_by_part, anchored_wav_by_part, _ = _discover_stem_wav_assets(
+        stems_dir, auto_prep_if_missing=(not gp_files)
+    )
+    if not gp_files and not solo_wav_by_part:
+        console.print(f"[bold red]Error:[/bold red] No stem .gp files or Moises WAVs found in {stems_dir}")
         raise typer.Exit(code=1)
 
-    solo_wav_by_part: dict[str, Path] = {}
-    anchored_wav_by_part: dict[str, Path] = {}
-    for cand_manifest in (stems_dir / "prepared" / "stems_manifest.json", stems_dir / "stems_manifest.json"):
-        if cand_manifest.exists():
-            mdata = json.loads(cand_manifest.read_text(encoding="utf-8"))
-            for a in mdata.get("assets", []):
-                pkey = a["part"].lower()
-                if a.get("solo_wav") and Path(a["solo_wav"]).exists():
-                    solo_wav_by_part[pkey] = Path(a["solo_wav"])
-                if a.get("anchored_wav") and Path(a["anchored_wav"]).exists():
-                    anchored_wav_by_part[pkey] = Path(a["anchored_wav"])
-    for wav in stems_dir.glob("*.wav"):
-        wl = wav.stem.lower()
-        if "drum" in wl or "+" in wl:
-            continue
-        for key in ("lead", "rhythm", "bass"):
-            if key in wl and key not in solo_wav_by_part:
-                solo_wav_by_part[key] = wav
+    def _classify_gp_part(gp_path: Path) -> str:
+        sl = gp_path.stem.lower()
+        if "lead" in sl or "solo" in sl:
+            return "lead"
+        if "rhythm" in sl or "rhy" in sl:
+            return "rhythm"
+        if "bass" in sl:
+            return "bass"
+        return sl
+
+    part_override: dict[Path, str] = {}
+    swap_notice = ""
+    lead_gp_cand = next((g for g in gp_files if _classify_gp_part(g) == "lead"), None)
+    rhy_gp_cand = next((g for g in gp_files if _classify_gp_part(g) == "rhythm"), None)
+    if (
+        lead_gp_cand is not None
+        and rhy_gp_cand is not None
+        and "lead" in solo_wav_by_part
+        and "rhythm" in solo_wav_by_part
+        and songsterr_runner is not None
+    ):
+        try:
+            align_ref = anchored_wav_by_part.get("lead") or solo_wav_by_part["lead"]
+            l_doc_chk = GPDocument.load(lead_gp_cand)
+            r_doc_chk = GPDocument.load(rhy_gp_cand)
+            l_idxs = [t.track_index for t in l_doc_chk.list_tracks() if t.is_fretted and "bass" not in t.instrument_type.lower()]
+            r_idxs = [t.track_index for t in r_doc_chk.list_tracks() if t.is_fretted and "bass" not in t.instrument_type.lower()]
+            if l_idxs and r_idxs:
+                l_sync, _ = generate_sync_map_with_songsterr_runner(lead_gp_cand, align_ref, songsterr_runner, cache_dir=cache_dir)
+                r_sync, _ = generate_sync_map_with_songsterr_runner(rhy_gp_cand, align_ref, songsterr_runner, cache_dir=cache_dir)
+
+                def _mean_cqt(doc_c: GPDocument, idxs_c: list[int], sync_c: Path, wav_c: Path) -> float:
+                    rep_c = audit_tab_against_audio(doc_c, None, idxs_c, cache_dir=cache_dir, sync_map_path=sync_c, stem_wav=wav_c)
+                    vals = [b.chroma_sim for b in rep_c.bars if b.chroma_sim is not None]
+                    return (sum(vals) / len(vals)) if vals else rep_c.mean_jaccard
+
+                c_ll = _mean_cqt(l_doc_chk, l_idxs, l_sync, solo_wav_by_part["lead"])
+                c_lr = _mean_cqt(l_doc_chk, l_idxs, l_sync, solo_wav_by_part["rhythm"])
+                c_rl = _mean_cqt(r_doc_chk, r_idxs, r_sync, solo_wav_by_part["lead"])
+                c_rr = _mean_cqt(r_doc_chk, r_idxs, r_sync, solo_wav_by_part["rhythm"])
+                if (c_lr > c_ll + 0.05) and (c_rl > c_rr + 0.05) and ((c_lr + c_rl) - (c_ll + c_rr) >= 0.14):
+                    part_override[lead_gp_cand] = "rhythm"
+                    part_override[rhy_gp_cand] = "lead"
+                    swap_notice = (
+                        f"Auto-corrected swapped guitar GPs: {lead_gp_cand.name}->rhythm (CQT {c_lr:.3f}>{c_ll:.3f}), "
+                        f"{rhy_gp_cand.name}->lead (CQT {c_rl:.3f}>{c_rr:.3f})"
+                    )
+        except Exception:
+            pass
 
     specs: list[TrackMergeSpec] = []
     part_by_spec_idx: list[str] = []
     used_targets: set[int] = set()
     for gp in gp_files:
-        stem_l = gp.stem.lower()
-        if "lead" in stem_l or "solo" in stem_l:
-            part = "lead"
-        elif "rhythm" in stem_l or "rhy" in stem_l:
-            part = "rhythm"
-        elif "bass" in stem_l:
-            part = "bass"
-        else:
-            part = gp.stem.lower()
+        part = part_override.get(gp) or _classify_gp_part(gp)
 
         src_preview = GPDocument.load(gp)
         active_fretted = sorted(
@@ -910,14 +1282,62 @@ def assemble(
     resolved_audio = audio_file
     if resolved_audio is None and youtube is not None:
         resolved_audio = fetch_youtube_audio(youtube, output_dir=cache_dir / "youtube")
-
-    merged_doc, merge_res = merge_stem_tracks(
-        master_gp,
-        specs,
-        audio_path=resolved_audio,
-        songsterr_runner_dir=songsterr_runner,
-        cache_dir=cache_dir,
+    align_fallback = (
+        resolved_audio
+        or anchored_wav_by_part.get("rhythm")
+        or anchored_wav_by_part.get("lead")
+        or (next(iter(solo_wav_by_part.values())) if solo_wav_by_part else None)
     )
+
+    sync_map_path: Optional[Path] = None
+    if align_fallback is not None and songsterr_runner is not None:
+        sync_map_path, _ = generate_sync_map_with_songsterr_runner(
+            master_gp, align_fallback, songsterr_runner, cache_dir=cache_dir
+        )
+
+    # Always un-scramble Master Lead <-> Rhythm in `master_doc_preview` when both solo guitar stems exist
+    # so `recover_empty_bars_from_master`, `preserve_master_articulations`, and `--select-best` always use
+    # a clean un-scrambled Master reference; in partial/0-guitar-stem mode, also merge onto that un-scrambled base.
+    uploaded_parts = set(part_by_spec_idx)
+    partial_guitar_mode = "lead" not in uploaded_parts or "rhythm" not in uploaded_parts
+    unscramble_notice = ""
+    merge_base_gp = master_gp
+    tmp_unscrambled_gp: Optional[Path] = None
+    if "lead" in solo_wav_by_part and "rhythm" in solo_wav_by_part:
+        m_lead_idx = find_target_track("lead")
+        m_rhy_idx = find_target_track("rhythm")
+        if m_lead_idx is not None and m_rhy_idx is not None and m_lead_idx != m_rhy_idx:
+            urep = unscramble_master_guitars_with_stems(
+                master_doc_preview,
+                m_lead_idx,
+                m_rhy_idx,
+                lead_wav=solo_wav_by_part["lead"],
+                rhythm_wav=solo_wav_by_part["rhythm"],
+                sync_map_path=sync_map_path,
+                cache_dir=cache_dir,
+            )
+            if urep.total_changed_bars > 0 and partial_guitar_mode:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                tmp_unscrambled_gp = cache_dir / f"_{master_gp.stem}_pre_unscrambled.gp"
+                master_doc_preview.save(tmp_unscrambled_gp)
+                merge_base_gp = tmp_unscrambled_gp
+                unscramble_notice = (
+                    f"Pre-merge Moises un-scramble: moved {len(urep.moved_lead_to_rhythm_bars)} Lead->Rhythm, "
+                    f"{len(urep.moved_rhythm_to_lead_bars)} Rhythm->Lead, swapped {len(urep.swapped_dual_bars)} dual | "
+                    f"cleared {len(urep.cleared_silent_lead_bars) + len(urep.cleared_silent_rhythm_bars)} silent-bleed bars"
+                )
+
+    try:
+        merged_doc, merge_res = merge_stem_tracks(
+            merge_base_gp,
+            specs,
+            audio_path=align_fallback,
+            songsterr_runner_dir=songsterr_runner,
+            cache_dir=cache_dir,
+        )
+    finally:
+        if tmp_unscrambled_gp is not None:
+            tmp_unscrambled_gp.unlink(missing_ok=True)
 
     part_by_target_idx: dict[int, str] = {}
     targets_by_part: dict[str, list[int]] = {}
@@ -927,12 +1347,6 @@ def assemble(
         targets_by_part.setdefault(part, []).append(tr_rep.target_track_idx)
         if spec.target_track_idx is None and part in ("lead", "rhythm"):
             extra_guitar_targets.append(tr_rep.target_track_idx)
-
-    sync_map_path: Optional[Path] = None
-    if resolved_audio is not None and songsterr_runner is not None:
-        sync_map_path, _ = generate_sync_map_with_songsterr_runner(
-            master_gp, resolved_audio, songsterr_runner, cache_dir=cache_dir
-        )
 
     orig_track_count = len(master_doc_preview.list_tracks())
 
@@ -950,6 +1364,7 @@ def assemble(
         rhy_idx = rhy_targets[0] if rhy_targets else find_target_track("rhythm")
         if lead_idx is not None and rhy_idx is not None and lead_idx != rhy_idx:
             lead_rms_map: Optional[dict[int, float]] = None
+            rhy_rms_map: Optional[dict[int, float]] = None
             if "lead" in solo_wav_by_part and lead_idx < len(merged_doc.list_tracks()):
                 rep_l_rms = audit_tab_against_audio(
                     merged_doc,
@@ -960,6 +1375,16 @@ def assemble(
                     stem_wav=solo_wav_by_part["lead"],
                 )
                 lead_rms_map = {b.bar_index: b.guitar_db for b in rep_l_rms.bars if b.guitar_db is not None}
+            if "rhythm" in solo_wav_by_part and rhy_idx < len(merged_doc.list_tracks()):
+                rep_r_rms = audit_tab_against_audio(
+                    merged_doc,
+                    None,
+                    [rhy_idx],
+                    cache_dir=cache_dir,
+                    sync_map_path=sync_map_path,
+                    stem_wav=solo_wav_by_part["rhythm"],
+                )
+                rhy_rms_map = {b.bar_index: b.guitar_db for b in rep_r_rms.bars if b.guitar_db is not None}
             crep = condense_guitar_layers(
                 merged_doc,
                 lead_idx,
@@ -968,12 +1393,18 @@ def assemble(
                 original_master_doc=master_doc_preview,
                 preserve_master_articulations=True,
                 lead_bar_rms_db=lead_rms_map,
+                rhythm_bar_rms_db=rhy_rms_map,
             )
             final_lead_idx = crep.lead_track_idx
             final_rhy_idx = crep.rhythm_track_idx
-            folded_lead_bars = set(crep.folded_lead_bar_indices)
-            folded_rhy_bars = set(crep.folded_rhythm_bar_indices)
-            silent_lbl = f", {crep.dropped_silent_lead_bars} silent-lead" if crep.dropped_silent_lead_bars else ""
+            folded_lead_bars = set(crep.cross_folded_lead_bar_indices)
+            folded_rhy_bars = set(crep.cross_folded_rhythm_bar_indices)
+            silent_parts: list[str] = []
+            if crep.dropped_silent_lead_bars:
+                silent_parts.append(f"{crep.dropped_silent_lead_bars} silent-lead")
+            if crep.dropped_silent_rhythm_bars:
+                silent_parts.append(f"{crep.dropped_silent_rhythm_bars} silent-rhythm")
+            silent_lbl = (", " + ", ".join(silent_parts)) if silent_parts else ""
             condense_summary = (
                 f"2-guitar condense: folded {crep.folded_to_lead_bars} bars->Lead, "
                 f"{crep.folded_to_rhythm_bars} bars->Rhythm | dropped {crep.dropped_duplicate_bars} dupes, "
@@ -981,18 +1412,25 @@ def assemble(
                 f"preserved {crep.preserved_master_articulation_bars} master articulation bars"
             )
 
-    # Resolve primary surviving track index per part after condensation
+    # Resolve primary surviving track index per part after condensation (falling back to Master tracks
+    # for skipped stems like Bass or a skipped Guitar stem so they still receive solo-WAV refinement!)
     active_target_by_part: dict[str, int] = {}
     if final_lead_idx is not None:
         active_target_by_part["lead"] = final_lead_idx
     elif targets_by_part.get("lead"):
         active_target_by_part["lead"] = targets_by_part["lead"][0]
+    elif "lead" in solo_wav_by_part and find_target_track("lead") is not None:
+        active_target_by_part["lead"] = find_target_track("lead")  # type: ignore[assignment]
     if final_rhy_idx is not None:
         active_target_by_part["rhythm"] = final_rhy_idx
     elif targets_by_part.get("rhythm"):
         active_target_by_part["rhythm"] = targets_by_part["rhythm"][0]
+    elif "rhythm" in solo_wav_by_part and find_target_track("rhythm") is not None:
+        active_target_by_part["rhythm"] = find_target_track("rhythm")  # type: ignore[assignment]
     if targets_by_part.get("bass"):
         active_target_by_part["bass"] = targets_by_part["bass"][0]
+    elif "bass" in solo_wav_by_part and find_target_track("bass") is not None:
+        active_target_by_part["bass"] = find_target_track("bass")  # type: ignore[assignment]
 
     # 2. Recover stem dropout, onset-collapsed, chord-chattering, or pitch-mismatch bars from Master GP
     # whenever the solo stem WAV confirms Master is decisively better.
@@ -1090,14 +1528,23 @@ def assemble(
             solo_wav = solo_wav_by_part.get(part)
             if t_idx is None or solo_wav is None or t_idx >= len(merged_doc.list_tracks()):
                 continue
-            ctx_tracks = surviving_guitars if (part in ("lead", "rhythm") and surviving_guitars) else [t_idx]
+            is_uploaded_stem = part in uploaded_parts
+            ctx_tracks = (
+                surviving_guitars
+                if (is_uploaded_stem and part in ("lead", "rhythm") and surviving_guitars)
+                else [t_idx]
+            )
             prot_bars: frozenset[int] = frozenset()
             if not guitars_reverted_to_master:
                 if part == "lead":
                     prot_bars = frozenset(folded_lead_bars)
                 elif part == "rhythm":
                     prot_bars = frozenset(folded_rhy_bars)
-            ref_cfg = RefineConfig(protected_ghost_bars=prot_bars)
+            ref_cfg = (
+                RefineConfig(protected_ghost_bars=prot_bars)
+                if is_uploaded_stem
+                else RefineConfig(min_fill_rms_db=-15.0, protected_ghost_bars=prot_bars)
+            )
             ref_res = refine_track_against_audio(
                 merged_doc,
                 resolved_audio,
@@ -1118,6 +1565,35 @@ def assemble(
 
     unhalve_info = merged_doc.auto_unhalve_halftime_grid() if auto_unhalve else None
 
+    continuity_summary = ""
+    if condense_guitars:
+        cont_l_idx = active_target_by_part.get("lead") if "lead" in active_target_by_part else find_target_track("lead")
+        cont_r_idx = active_target_by_part.get("rhythm") if "rhythm" in active_target_by_part else find_target_track("rhythm")
+        if (
+            cont_l_idx is not None
+            and cont_r_idx is not None
+            and cont_l_idx != cont_r_idx
+            and cont_l_idx < len(merged_doc.list_tracks())
+            and cont_r_idx < len(merged_doc.list_tracks())
+        ):
+            cont_rep = consolidate_single_guitar_keys_phrases(merged_doc, cont_l_idx, cont_r_idx)
+            if cont_rep.total_moved_bars > 0:
+                move_parts: list[str] = []
+                if cont_rep.moved_lead_to_rhythm_bars:
+                    lbls = ", ".join(str(b + 1) for b in cont_rep.moved_lead_to_rhythm_bars)
+                    move_parts.append(
+                        f"{len(cont_rep.moved_lead_to_rhythm_bars)} Lead->Rhythm bar(s) [{lbls}]"
+                    )
+                if cont_rep.moved_rhythm_to_lead_bars:
+                    lbls = ", ".join(str(b + 1) for b in cont_rep.moved_rhythm_to_lead_bars)
+                    move_parts.append(
+                        f"{len(cont_rep.moved_rhythm_to_lead_bars)} Rhythm->Lead bar(s) [{lbls}]"
+                    )
+                continuity_summary = (
+                    f"1-guitar+keys continuity: consolidated {cont_rep.consolidated_phrases} phrase(s) "
+                    f"({' | '.join(move_parts)})"
+                )
+
     fretted = [t.track_index for t in merged_doc.list_tracks() if t.is_fretted]
     opt_res = optimize_tracks(merged_doc, fretted, apply=True) if fretted else []
     reloc = sum(r.relocated_notes for r in opt_res)
@@ -1134,12 +1610,18 @@ def assemble(
         f"Bars: [bold cyan]{merged_doc.num_bars}[/bold cyan] | "
         f"Fretboard optimized: [green]{reloc}/{tot}[/green] notes relocated across tracks {fretted}",
     ]
+    if swap_notice:
+        details.append(swap_notice)
+    if unscramble_notice:
+        details.append(unscramble_notice)
     if unhalve_info is not None:
         ob, nb, tcs = unhalve_info
         bpm_lbl = ", ".join(f"{o:g}->{n:g} BPM" for o, n in tcs[:3])
         details.append(f"Half-time tempo fix: [bold green]{ob} -> {nb} bars[/bold green] ({bpm_lbl})")
     if condense_summary:
         details.append(condense_summary)
+    if continuity_summary:
+        details.append(continuity_summary)
     if recovery_summaries:
         details.append("Master bar recovery: " + " | ".join(recovery_summaries))
     if best_source_notes:

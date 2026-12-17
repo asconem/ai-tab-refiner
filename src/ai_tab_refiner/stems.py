@@ -33,7 +33,15 @@ _PART_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("guitar", re.compile(r"\bguitar\b|\bgtr\b", re.I)),
     ("vocals", re.compile(r"\bvocal|\bvoice\b|\bvox\b", re.I)),
     ("keys", re.compile(r"\bpiano\b|\bkeys?\b|\bsynth\b|\borgan\b", re.I)),
+    ("other", re.compile(r"\bother\b", re.I)),
 ]
+
+_MOISES_KHZ_PART_RE = re.compile(r"\b\d+\s*khz\s*-\s*([^-]+?)(?:\s*-|$)", re.I)
+_PREMIXED_DRUMS_RE = re.compile(
+    r"(?:\b(?:lead|solo|rhythm|rhy|acoustic|bass|guitar|gtr|keys|piano|synth|organ)\b"
+    r"[\s_+-]*(?:\+|with|and)?[\s_+-]*drums?\b|\+\s*drums?\b)",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -158,42 +166,44 @@ def mix_stem_with_drums(
         tmp_drums.unlink(missing_ok=True)
 
 
-def wrap_audio_to_youtube_mp4(audio_path: str | Path, out_mp4: str | Path) -> Path:
+def wrap_audio_to_youtube_mp4(
+    audio_path: str | Path,
+    out_mp4: str | Path,
+    *,
+    title: str | None = None,
+) -> Path:
     """Wrap an audio file into a tiny 1-fps black-screen MP4 suitable for fast Unlisted YouTube upload."""
     src = Path(audio_path)
     dst = Path(out_mp4)
     dst.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = get_ffmpeg_exe()
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-v",
-            "error",
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=1280x720:r=1",
-            "-i",
-            str(src),
-            "-c:v",
-            "libx264",
-            "-tune",
-            "stillimage",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "320k",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-            str(dst),
-        ],
-        check=True,
-    )
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-v",
+        "error",
+        "-nostdin",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=1280x720:r=1",
+        "-i",
+        str(src),
+        "-c:v",
+        "libx264",
+        "-tune",
+        "stillimage",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "320k",
+    ]
+    if title:
+        cmd.extend(["-metadata", f"title={title}"])
+    cmd.extend(["-shortest", "-movflags", "+faststart", str(dst)])
+    subprocess.run(cmd, check=True)
     return dst
 
 
@@ -213,9 +223,7 @@ def discover_moises_stems(stems_dir: str | Path) -> tuple[dict[str, Path], Path 
         raise FileNotFoundError(f"No audio files ({', '.join(sorted(AUDIO_EXTENSIONS))}) found in {root}")
 
     # Detect whether the user already pre-mixed `lead+drums` / `rhythm+drums` files
-    premixed_files = [
-        p for p in audio_files if re.search(r"(\+|_|\bwith\b|\band\b).*drums?", p.stem, re.I)
-    ]
+    premixed_files = [p for p in audio_files if _PREMIXED_DRUMS_RE.search(p.stem)]
     if premixed_files and len(premixed_files) == len(audio_files):
         parts: dict[str, Path] = {}
         for p in premixed_files:
@@ -227,14 +235,14 @@ def discover_moises_stems(stems_dir: str | Path) -> tuple[dict[str, Path], Path 
     drums_file: Path | None = None
     part_files: dict[str, Path] = {}
     for p in audio_files:
-        if re.search(r"(\+|_|\bwith\b).*drums?", p.stem, re.I):
+        if _PREMIXED_DRUMS_RE.search(p.stem):
             cleaned = re.sub(r"[\s_+&-]*drums?.*$", "", p.stem, flags=re.I).strip(" _-+")
             part_files[_classify_part_name(cleaned or p.stem)] = p
             continue
         part = _classify_part_name(p.stem)
         if part == "drums":
             drums_file = p
-        elif part not in {"vocals"}:
+        elif part not in {"vocals", "other"}:
             # Handle duplicate names safely
             key = part
             suffix = 2
@@ -247,11 +255,18 @@ def discover_moises_stems(stems_dir: str | Path) -> tuple[dict[str, Path], Path 
 
 
 def _classify_part_name(stem_name: str) -> str:
-    normalized = re.sub(r"[_\-+]+", " ", stem_name)
+    m_khz = _MOISES_KHZ_PART_RE.search(stem_name)
+    target = m_khz.group(1) if m_khz is not None else stem_name
+    normalized = re.sub(r"[_\-+]+", " ", target)
     for label, pat in _PART_PATTERNS:
         if pat.search(normalized):
             return label
-    safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", stem_name.strip().lower()).strip("_")
+    if m_khz is not None:
+        normalized_full = re.sub(r"[_\-+]+", " ", stem_name)
+        for label, pat in _PART_PATTERNS:
+            if pat.search(normalized_full):
+                return label
+    safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", target.strip().lower()).strip("_")
     return safe or "stem"
 
 
@@ -292,7 +307,7 @@ def prep_moises_stems(
     )
 
     for part, src_path in sorted(part_files.items()):
-        is_premixed_name = bool(re.search(r"(\+|_|\bwith\b).*drums?", src_path.stem, re.I))
+        is_premixed_name = bool(_PREMIXED_DRUMS_RE.search(src_path.stem))
         if detected_drums is not None and not already_mixed and not is_premixed_name:
             solo_wav = solo_dir / f"{part}.wav"
             decode_to_stereo_wav(src_path, solo_wav)
@@ -313,9 +328,15 @@ def prep_moises_stems(
             drum_anchored = is_premixed_name or already_mixed
             solo_str = None if drum_anchored else str(anchored_wav)
 
-        mp4_path = yt_dir / f"{part}+drums.mp4"
+        raw_slug = re.sub(r"[^a-zA-Z0-9]+", "-", in_dir.name).strip("-").lower()
+        generic_dirs = {"moises", "stems", "in", "input", "audio", "wavs", "raw"}
+        slug_prefix = f"{raw_slug}-" if raw_slug and raw_slug not in generic_dirs else ""
+        part_upper = part.upper()
+        mp4_name = f"{slug_prefix}{part_upper}-drums.mp4"
+        mp4_title = f"{raw_slug} {part_upper} drums".strip() if slug_prefix else f"{part_upper} drums"
+        mp4_path = yt_dir / mp4_name
         if not skip_mp4:
-            wrap_audio_to_youtube_mp4(anchored_wav, mp4_path)
+            wrap_audio_to_youtube_mp4(anchored_wav, mp4_path, title=mp4_title)
 
         manifest.assets.append(
             PreparedStemAsset(
