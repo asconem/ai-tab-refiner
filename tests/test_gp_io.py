@@ -1531,3 +1531,235 @@ class TestMoisesStemPrepAndMerge:
             reloaded = GPDocument.load(out_gp)
             assert reloaded.num_bars == 354
             assert reloaded.get_tempo_automations()[0].bpm == 176.0
+
+    def test_waveform_attack_estimation_separates_sustained_decay_from_fast_strumming(
+        self, tmp_path: Path
+    ) -> None:
+        from ai_tab_refiner.ears import compute_bar_audio_features
+
+        sr = 22050
+        bar_dur = 2.0
+        n_bar = int(sr * bar_dur)
+        t_bar = np.linspace(0.0, bar_dur, n_bar, endpoint=False, dtype=np.float32)
+
+        def chord_tone(t_arr: np.ndarray) -> np.ndarray:
+            # Rich E5 guitar chord harmonics (E2=82.4, B2=123.5, E3=164.8 + upper harmonics)
+            sig = np.zeros_like(t_arr)
+            for f0 in (82.41, 123.47, 164.81):
+                for h, amp in ((1, 0.35), (2, 0.22), (3, 0.14), (6, 0.06), (12, 0.03)):
+                    sig += amp * np.sin(2.0 * np.pi * (f0 * h) * t_arr)
+            return sig
+
+        # Bar 0 (0..2s): Single chord strike on downbeat with smooth exponential sustain decay
+        env0 = np.where(t_bar < 0.02, t_bar / 0.02, np.exp(-1.1 * (t_bar - 0.02)))
+        y_bar0 = 0.6 * env0 * chord_tone(t_bar)
+
+        # Bar 1 (2..4s): 12 genuine percussive chord strums across the bar
+        y_bar1 = np.zeros(n_bar, dtype=np.float32)
+        n_strums = 12
+        strum_len = n_bar // n_strums
+        rng = np.random.default_rng(42)
+        for k in range(n_strums):
+            s0 = k * strum_len
+            s1 = min(n_bar, s0 + strum_len)
+            tl = np.linspace(0.0, (s1 - s0) / sr, s1 - s0, endpoint=False, dtype=np.float32)
+            env_k = np.where(tl < 0.008, tl / 0.008, np.exp(-14.0 * (tl - 0.008)))
+            pick_burst = 0.25 * np.exp(-90.0 * tl) * rng.standard_normal(len(tl)).astype(np.float32)
+            y_bar1[s0:s1] = 0.6 * env_k * chord_tone(tl) + pick_burst
+
+        wav_path = tmp_path / "sustained_vs_strummed.wav"
+        sf.write(str(wav_path), np.concatenate([y_bar0, y_bar1]), sr)
+
+        windows = load_bar_windows(None, num_bars=2, default_bpm=120.0)
+        feats = compute_bar_audio_features(wav_path, windows, include_sibling_bleed=False)
+        assert feats[0].waveform_attack_count is not None
+        assert feats[1].waveform_attack_count is not None
+        assert feats[0].waveform_attack_count <= 2, f"Sustained chord had excess attacks: {feats[0].waveform_attack_count}"
+        assert feats[1].waveform_attack_count >= 10, f"Fast strumming missed attacks: {feats[1].waveform_attack_count}"
+
+        # Also verify compare_tab_and_audio_bars computes chord-attack, repeat-chord, and muted-attack counts
+        def mk_note(bar: int, beat: int, ni: int, midi: int, muted: bool = False) -> NoteRecord:
+            return NoteRecord(
+                occurrence_key=(bar, 0, beat, ni),
+                note_id=bar * 100 + beat * 10 + ni,
+                beat_id=bar * 100 + beat,
+                bar_id=bar,
+                voice_id=bar,
+                bar_index=bar,
+                voice_slot=0,
+                beat_index_in_voice=beat,
+                note_index_in_beat=ni,
+                string_idx=ni,
+                fret=2,
+                midi=midi,
+                muted=muted,
+            )
+
+        # Bar 0: 12 machine-gun repeated E5 chords -> 12 chord attacks, 11 consecutive repeats
+        bar0_notes = [n for b in range(12) for n in (mk_note(0, b, 0, 40), mk_note(0, b, 1, 47))]
+        # Bar 1: Funk alternation E5 -> muted x -> E5 -> muted x (0 consecutive identical chord repeats!)
+        bar1_notes = [
+            mk_note(1, 0, 0, 40), mk_note(1, 0, 1, 47),
+            mk_note(1, 1, 0, 40, muted=True), mk_note(1, 1, 1, 45, muted=True),
+            mk_note(1, 2, 0, 40), mk_note(1, 2, 1, 47),
+            mk_note(1, 3, 0, 40, muted=True), mk_note(1, 3, 1, 45, muted=True),
+        ]
+        audits = compare_tab_and_audio_bars({0: bar0_notes, 1: bar1_notes}, [], windows, bar_features=feats)
+        assert audits[0].tab_attack_count == 12
+        assert audits[0].tab_chord_attack_count == 12
+        assert audits[0].tab_repeat_chord_count == 11
+        assert audits[0].tab_muted_attack_count == 0
+        assert audits[0].waveform_attack_count == feats[0].waveform_attack_count
+
+        assert audits[1].tab_attack_count == 2
+        assert audits[1].tab_chord_attack_count == 2
+        assert audits[1].tab_repeat_chord_count == 0
+        assert audits[1].tab_muted_attack_count == 2
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_recover_chord_chattering_bars_from_master_and_preserve_real_strumming(self) -> None:
+        from ai_tab_refiner.ears import AuditReport, BarAudit
+        from ai_tab_refiner.merge import recover_empty_bars_from_master, score_audit_report
+
+        master_doc = GPDocument.load(WORKSPACE_GP)
+        stem_doc = GPDocument.load(WORKSPACE_GP)
+        active_bars = sorted({n.bar_index for n in master_doc.get_track_notes(1) if not n.muted})
+        assert len(active_bars) >= 5
+        b_chatter, b_real_strum, b_arpeggio, b_funk_muted, b_bad_master = active_bars[:5]
+
+        # Mutate stem_doc on all 5 test bars so recovery actually changes XML only on b_chatter
+        for bi in (b_chatter, b_real_strum, b_arpeggio, b_funk_muted, b_bad_master):
+            first_n = next(n for n in stem_doc.get_track_notes(1) if n.bar_index == bi and not n.muted)
+            new_fret = first_n.fret + 1 if first_n.fret < 20 else first_n.fret - 1
+            new_midi = first_n.midi + (1 if first_n.fret < 20 else -1)
+            stem_doc.apply_note_pitch_updates(
+                [NotePitchUpdate(first_n.occurrence_key, new_midi, first_n.string_idx, new_fret)],
+                track_idx=1,
+            )
+
+        stem_audits: list[BarAudit] = []
+        master_audits: list[BarAudit] = []
+        for bi in range(master_doc.num_bars):
+            if bi == b_chatter:
+                # 1. Machine-gun chattering (14 chord attacks, 12 repeats) over sustained audio (wav_atk=2) -> MUST recover!
+                stem_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=56, audio_note_count=6, tab_pitch_classes=["F", "A", "C"],
+                    audio_pitch_classes=["F", "A", "C"], jaccard=1.0, flags=[],
+                    chroma_sim=0.84, guitar_db=-2.0, tab_attack_count=14, audio_attack_count=8,
+                    waveform_attack_count=2, tab_chord_attack_count=14, tab_repeat_chord_count=12,
+                ))
+                master_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=10, audio_note_count=6, tab_pitch_classes=["F", "A", "C"],
+                    audio_pitch_classes=["F", "A", "C"], jaccard=1.0, flags=[],
+                    chroma_sim=0.85, guitar_db=-2.0, tab_attack_count=2, audio_attack_count=8,
+                    waveform_attack_count=2, tab_chord_attack_count=2, tab_repeat_chord_count=0,
+                ))
+            elif bi == b_real_strum:
+                # 2. Genuine fast 16th-note strumming (wav_atk=13) where Master collapsed to 2 -> MUST NOT overwrite!
+                stem_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=56, audio_note_count=12, tab_pitch_classes=["F", "A", "C"],
+                    audio_pitch_classes=["F", "A", "C"], jaccard=1.0, flags=[],
+                    chroma_sim=0.88, guitar_db=-2.0, tab_attack_count=14, audio_attack_count=12,
+                    waveform_attack_count=13, tab_chord_attack_count=14, tab_repeat_chord_count=12,
+                ))
+                master_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=10, audio_note_count=12, tab_pitch_classes=["F", "A", "C"],
+                    audio_pitch_classes=["F", "A", "C"], jaccard=1.0, flags=[],
+                    chroma_sim=0.86, guitar_db=-2.0, tab_attack_count=2, audio_attack_count=12,
+                    waveform_attack_count=13, tab_chord_attack_count=2, tab_repeat_chord_count=0,
+                ))
+            elif bi == b_arpeggio:
+                # 3. Single-note arpeggio (tab_chord_attack_count=1, tab_repeat_chord_count=0) -> MUST NOT overwrite!
+                stem_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=10, audio_note_count=6, tab_pitch_classes=["D", "F#", "A"],
+                    audio_pitch_classes=["D", "F#", "A"], jaccard=1.0, flags=[],
+                    chroma_sim=0.92, guitar_db=-6.0, tab_attack_count=8, audio_attack_count=6,
+                    waveform_attack_count=2, tab_chord_attack_count=1, tab_repeat_chord_count=0,
+                ))
+                master_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=5, audio_note_count=6, tab_pitch_classes=["D", "F#", "A"],
+                    audio_pitch_classes=["D", "F#", "A"], jaccard=1.0, flags=[],
+                    chroma_sim=0.89, guitar_db=-6.0, tab_attack_count=1, audio_attack_count=6,
+                    waveform_attack_count=2, tab_chord_attack_count=1, tab_repeat_chord_count=0,
+                ))
+            elif bi == b_funk_muted:
+                # 4. Master has 2 chord attacks + 10 muted funky scratches (eff_m_attacks=12) -> MUST NOT overwrite!
+                stem_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=32, audio_note_count=6, tab_pitch_classes=["A", "C"],
+                    audio_pitch_classes=["A", "C"], jaccard=1.0, flags=[],
+                    chroma_sim=0.86, guitar_db=-4.0, tab_attack_count=8, audio_attack_count=6,
+                    waveform_attack_count=3, tab_chord_attack_count=8, tab_repeat_chord_count=6,
+                ))
+                master_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=36, audio_note_count=6, tab_pitch_classes=["A", "C"],
+                    audio_pitch_classes=["A", "C"], jaccard=1.0, flags=[],
+                    chroma_sim=0.85, guitar_db=-4.0, tab_attack_count=2, audio_attack_count=6,
+                    waveform_attack_count=3, tab_chord_attack_count=2, tab_repeat_chord_count=0,
+                    tab_muted_attack_count=10,
+                ))
+            elif bi == b_bad_master:
+                # 5. Master CQT < 0.80 (wrong chord in Master) -> MUST NOT overwrite!
+                stem_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=40, audio_note_count=6, tab_pitch_classes=["F#", "C#"],
+                    audio_pitch_classes=["F#", "C#"], jaccard=1.0, flags=[],
+                    chroma_sim=0.89, guitar_db=-2.0, tab_attack_count=10, audio_attack_count=6,
+                    waveform_attack_count=2, tab_chord_attack_count=10, tab_repeat_chord_count=8,
+                ))
+                master_audits.append(BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=3, audio_note_count=6, tab_pitch_classes=["E", "B"],
+                    audio_pitch_classes=["F#", "C#"], jaccard=0.0, flags=[],
+                    chroma_sim=0.65, guitar_db=-2.0, tab_attack_count=1, audio_attack_count=6,
+                    waveform_attack_count=2, tab_chord_attack_count=1, tab_repeat_chord_count=0,
+                ))
+            else:
+                ba = BarAudit(
+                    bar_index=bi, start_sec=float(bi), end_sec=float(bi + 1),
+                    tab_note_count=4, audio_note_count=3, tab_pitch_classes=["E"],
+                    audio_pitch_classes=["E"], jaccard=0.90, flags=[],
+                    chroma_sim=0.92, guitar_db=-4.0, tab_attack_count=3, audio_attack_count=3,
+                    waveform_attack_count=3, tab_chord_attack_count=3, tab_repeat_chord_count=0,
+                )
+                stem_audits.append(ba)
+                master_audits.append(ba)
+
+        rep_s = AuditReport(
+            gp_file="s.gp", audio_file="s.wav", track_idx=1, track_indices=[1],
+            track_name="Rhythm", track_names=["Rhythm"], youtube_video_id=None, sync_source="sync",
+            num_bars=master_doc.num_bars, mean_jaccard=0.90, flagged_count=0, bars=stem_audits,
+        )
+        rep_m = AuditReport(
+            gp_file="m.gp", audio_file="s.wav", track_idx=1, track_indices=[1],
+            track_name="Rhythm", track_names=["Rhythm"], youtube_video_id=None, sync_source="sync",
+            num_bars=master_doc.num_bars, mean_jaccard=0.90, flagged_count=0, bars=master_audits,
+        )
+
+        # Confirm chatter_penalty lowers score on chattering bar vs clean sustained bar
+        rep_only_chatter = AuditReport(
+            gp_file="s.gp", audio_file="s.wav", track_idx=1, track_indices=[1],
+            track_name="Rhythm", track_names=["Rhythm"], youtube_video_id=None, sync_source="sync",
+            num_bars=1, mean_jaccard=1.0, flagged_count=0, bars=[stem_audits[b_chatter]],
+        )
+        rep_only_clean = AuditReport(
+            gp_file="m.gp", audio_file="s.wav", track_idx=1, track_indices=[1],
+            track_name="Rhythm", track_names=["Rhythm"], youtube_video_id=None, sync_source="sync",
+            num_bars=1, mean_jaccard=1.0, flagged_count=0, bars=[master_audits[b_chatter]],
+        )
+        assert score_audit_report(rep_only_clean) > score_audit_report(rep_only_chatter)
+
+        rec = recover_empty_bars_from_master(stem_doc, 1, master_doc, 1, rep_s, rep_m)
+        assert rec == [b_chatter]
+        orig_chatter_midis = [n.midi for n in master_doc.get_track_notes(1) if n.bar_index == b_chatter]
+        new_chatter_midis = [n.midi for n in stem_doc.get_track_notes(1) if n.bar_index == b_chatter]
+        assert new_chatter_midis == orig_chatter_midis
+        assert stem_doc.verify_tuning_midi_invariance(1) == []
+        assert stem_doc.verify_tie_consistency(1) == []

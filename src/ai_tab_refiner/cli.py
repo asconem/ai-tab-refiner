@@ -994,7 +994,7 @@ def assemble(
     if targets_by_part.get("bass"):
         active_target_by_part["bass"] = targets_by_part["bass"][0]
 
-    # 2. Recover stem dropout, onset-collapsed, or pitch-mismatch bars from Master GP
+    # 2. Recover stem dropout, onset-collapsed, chord-chattering, or pitch-mismatch bars from Master GP
     # whenever the solo stem WAV confirms Master is decisively better.
     recovery_summaries: list[str] = []
     if solo_wav_by_part and merged_doc.num_bars == master_doc_preview.num_bars:
@@ -1141,7 +1141,7 @@ def assemble(
     if condense_summary:
         details.append(condense_summary)
     if recovery_summaries:
-        details.append("Master dropout recovery: " + " | ".join(recovery_summaries))
+        details.append("Master bar recovery: " + " | ".join(recovery_summaries))
     if best_source_notes:
         details.append("Best-source selection: " + " | ".join(best_source_notes))
     if refine_summaries:

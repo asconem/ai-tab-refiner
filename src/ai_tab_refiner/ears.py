@@ -61,12 +61,13 @@ class BarWindow:
 
 @dataclass(frozen=True)
 class BarAudioFeatures:
-    """Waveform-level CQT chroma, RMS loudness, and sibling-stem bleed info for one bar."""
+    """Waveform-level CQT chroma, RMS loudness, percussive attack count, and sibling-stem bleed info."""
 
     bar_index: int
     chroma_unit: tuple[float, ...]  # 12-element L2-normalized CQT chroma (C=0..B=11)
     rms_db: float                   # bar RMS in dB relative to guitar stem's 95th percentile
     bleed_pcs: frozenset[int] = frozenset()
+    waveform_attack_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,10 @@ class BarAudit:
     bleed_filtered_pcs: list[str] = field(default_factory=list)
     tab_attack_count: int = 0
     audio_attack_count: int = 0
+    waveform_attack_count: int | None = None
+    tab_chord_attack_count: int = 0
+    tab_repeat_chord_count: int = 0
+    tab_muted_attack_count: int = 0
 
     @property
     def is_flagged(self) -> bool:
@@ -459,6 +464,99 @@ def find_sibling_stem_wavs(guitar_wav: str | Path) -> dict[str, Path]:
     return stems
 
 
+def _estimate_bar_waveform_attacks(
+    y_g: np.ndarray,
+    loaded_sr: int,
+    ref_rms: float,
+    bar_windows: Sequence[BarWindow],
+    *,
+    attack_hop: int = 256,
+    min_sep_frames: int = 5,
+) -> dict[int, int]:
+    """Estimate true percussive pick/strum attack counts per bar directly from the stem waveform.
+
+    Combines three complementary physical transient cues at ~11.6 ms resolution (`hop=256` @ 22.05 kHz)
+    and takes their maximum so genuine strumming (whether clean funk or heavily compressed overdrive)
+    is never underestimated, while flat/decaying sustained chords with synth bleed stay low:
+    1. Globally calibrated mel spectral-flux onset peaks (`delta=0.45` of track 90th percentile).
+    2. Audible (`>= -24 dB`) broadband RMS `+2.0 dB` 2-hop (~23 ms) envelope jumps.
+    3. Audible (`>= -24 dB`) `1.8–6.0 kHz` pick-transient spectral-flux peaks (`>= +2.0 dB` over bar median).
+    """
+    if len(y_g) < 2048:
+        return {w.bar_index: 0 for w in bar_windows}
+
+    oenv = librosa.onset.onset_strength(y=y_g, sr=loaded_sr, hop_length=attack_hop)
+    pos_o = oenv[oenv > 0.05]
+    ref_o90 = float(np.percentile(pos_o, 90)) if len(pos_o) > 0 else 1.0
+    ref_o90 = max(ref_o90, 1e-3)
+    oenv_norm = oenv / ref_o90
+
+    rms_fine = librosa.feature.rms(y=y_g, frame_length=1024, hop_length=attack_hop)[0]
+    rms_rel_db = 20.0 * np.log10(np.maximum(rms_fine, 1e-9) / max(ref_rms, 1e-6))
+
+    S = np.abs(librosa.stft(y_g, n_fft=1024, hop_length=attack_hop))
+    freqs = librosa.fft_frequencies(sr=loaded_sr, n_fft=1024)
+    hi_mask = (freqs >= 1800.0) & (freqs <= 6000.0)
+    if np.any(hi_mask) and S.shape[1] > 1:
+        S_hi = S[hi_mask, :]
+        hi_ref = max(float(np.max(S_hi)), 1e-9)
+        S_hi_db = librosa.amplitude_to_db(S_hi, ref=hi_ref)
+        hi_flux = np.mean(np.maximum(0.0, S_hi_db[:, 1:] - S_hi_db[:, :-1]), axis=0)
+    else:
+        hi_flux = np.zeros(max(1, len(oenv_norm)), dtype=np.float32)
+
+    n_avail = min(len(oenv_norm), len(rms_rel_db), len(hi_flux))
+    counts: dict[int, int] = {}
+    for win in bar_windows:
+        i0 = max(0, int(win.start_sec * loaded_sr / attack_hop))
+        i1 = min(n_avail, max(i0 + 1, int(win.end_sec * loaded_sr / attack_hop)))
+        if i0 >= n_avail or (i1 - i0) < 4:
+            counts[win.bar_index] = 0
+            continue
+
+        bo = oenv_norm[i0:i1]
+        br = rms_rel_db[i0:i1]
+        hf = hi_flux[i0:i1]
+
+        raw_mel = librosa.onset.onset_detect(
+            onset_envelope=bo,
+            sr=loaded_sr,
+            hop_length=attack_hop,
+            wait=min_sep_frames,
+            pre_avg=5,
+            post_avg=5,
+            pre_max=3,
+            post_max=3,
+            delta=0.45,
+        )
+        mel_peaks = sum(1 for p in raw_mel if int(p) < len(br) and br[int(p)] >= -26.0)
+
+        d_db = br[2:] - br[:-2]
+        rms_jumps = 0
+        last_j = -999
+        for j, val in enumerate(d_db):
+            if val >= 2.0 and br[j + 2] >= -24.0 and (j - last_j) >= min_sep_frames:
+                rms_jumps += 1
+                last_j = j
+
+        hf_med = float(np.median(hf))
+        pick_peaks = 0
+        last_h = -999
+        for j in range(1, len(hf) - 1):
+            if (
+                hf[j] >= hf[j - 1]
+                and hf[j] >= hf[j + 1]
+                and (hf[j] - hf_med) >= 2.0
+                and br[j] >= -24.0
+                and (j - last_h) >= min_sep_frames
+            ):
+                pick_peaks += 1
+                last_h = j
+
+        counts[win.bar_index] = int(max(mel_peaks, rms_jumps, pick_peaks))
+    return counts
+
+
 def compute_bar_audio_features(
     guitar_wav: str | Path,
     bar_windows: Sequence[BarWindow],
@@ -468,7 +566,7 @@ def compute_bar_audio_features(
     edge_trim_sec: float = 0.05,
     include_sibling_bleed: bool = True,
 ) -> dict[int, BarAudioFeatures]:
-    """Compute per-bar CQT chroma, relative RMS loudness (dB), and sibling-stem bleed PCs."""
+    """Compute per-bar CQT chroma, relative RMS loudness (dB), percussive attack count, and sibling bleed."""
     y_g, loaded_sr = librosa.load(str(guitar_wav), sr=sr, mono=True)
     if len(y_g) == 0:
         return {}
@@ -477,6 +575,7 @@ def compute_bar_audio_features(
     rms_g = librosa.feature.rms(y=y_g, hop_length=hop_length)[0]
     ref_rms = float(np.percentile(rms_g, 95)) if len(rms_g) > 0 else 1e-6
     ref_rms = max(ref_rms, 1e-6)
+    wav_attacks_by_bar = _estimate_bar_waveform_attacks(y_g, loaded_sr, ref_rms, bar_windows)
 
     # Optionally load vocals/piano/other stems to identify bleed leaking into guitar.wav
     sibling_data: list[tuple[str, np.ndarray, np.ndarray]] = []
@@ -504,6 +603,7 @@ def compute_bar_audio_features(
                 bar_index=win.bar_index,
                 chroma_unit=(0.0,) * 12,
                 rms_db=-96.0,
+                waveform_attack_count=0,
             )
             continue
 
@@ -533,6 +633,7 @@ def compute_bar_audio_features(
             chroma_unit=tuple(round(float(x), 4) for x in g_unit),
             rms_db=round(rms_db, 2),
             bleed_pcs=frozenset(bleed_pcs),
+            waveform_attack_count=wav_attacks_by_bar.get(win.bar_index, 0),
         )
     return features
 
@@ -701,13 +802,36 @@ def compare_tab_and_audio_bars(
             else {}
         )
 
-        tab_attacks = len(
-            {
-                (n.voice_slot, n.beat_index_in_voice)
-                for n in tab_notes
-                if not n.muted and not n.tie_destination
-            }
-        )
+        notes_by_beat: dict[tuple[int, int, int], list[NoteRecord]] = defaultdict(list)
+        for n in tab_notes:
+            notes_by_beat[(n.bar_id, n.voice_slot, n.beat_index_in_voice)].append(n)
+
+        tab_attacks = 0
+        tab_chord_attacks = 0
+        tab_repeat_chords = 0
+        tab_muted_attacks = 0
+        prev_voice_key: tuple[int, int] | None = None
+        prev_chord_midis: tuple[int, ...] = ()
+
+        for (b_id, v_slot, _b_idx) in sorted(notes_by_beat.keys()):
+            if (b_id, v_slot) != prev_voice_key:
+                prev_voice_key = (b_id, v_slot)
+                prev_chord_midis = ()
+            b_notes = notes_by_beat[(b_id, v_slot, _b_idx)]
+            pitched_atk = tuple(sorted(n.midi for n in b_notes if not n.muted and not n.tie_destination))
+            if pitched_atk:
+                tab_attacks += 1
+                if len(pitched_atk) >= 2:
+                    tab_chord_attacks += 1
+                    if pitched_atk == prev_chord_midis:
+                        tab_repeat_chords += 1
+                    prev_chord_midis = pitched_atk
+                else:
+                    prev_chord_midis = ()
+            elif any(n.muted for n in b_notes) and not any(not n.muted for n in b_notes):
+                tab_muted_attacks += 1
+                prev_chord_midis = ()
+
         onset_ts = sorted(
             an.start_sec
             for an in bar_audio
@@ -719,6 +843,8 @@ def compare_tab_and_audio_bars(
             if (ots - last_onset_t) > 0.07:
                 audio_attacks += 1
                 last_onset_t = ots
+
+        wav_attacks = feat.waveform_attack_count if feat is not None else None
 
         audits.append(
             BarAudit(
@@ -741,6 +867,10 @@ def compare_tab_and_audio_bars(
                 bleed_filtered_pcs=[_PITCH_CLASS_NAMES[p] for p in bleed_filtered],
                 tab_attack_count=tab_attacks,
                 audio_attack_count=audio_attacks,
+                waveform_attack_count=wav_attacks,
+                tab_chord_attack_count=tab_chord_attacks,
+                tab_repeat_chord_count=tab_repeat_chords,
+                tab_muted_attack_count=tab_muted_attacks,
             )
         )
     return audits

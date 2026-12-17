@@ -1197,8 +1197,9 @@ def score_audit_report(report: AuditReport) -> float:
     """Compute a unified `[0..1]` audio-accuracy score from a solo-stem `AuditReport`.
 
     Combines waveform CQT chroma similarity (`0.55`), Basic Pitch Jaccard agreement (`0.30`),
-    strong-bar coverage (`0.15`), minus penalties for flagged mismatch/missing bars (`0.15`)
-    and severe note-onset collapse on multi-attack bars (`0.10`).
+    strong-bar coverage (`0.15`), minus penalties for flagged mismatch/missing bars (`0.15`),
+    severe note-onset collapse on multi-attack bars (`0.10`), and over-transcribed
+    "machine-gun chord chattering" on sustained waveform bars (`0.10`).
     """
     n_bars = max(1, report.num_bars)
     chromas = [b.chroma_sim for b in report.bars if b.chroma_sim is not None]
@@ -1214,12 +1215,26 @@ def score_audit_report(report: AuditReport) -> float:
     ]
     collapse_penalty = (sum(collapse_deficits) / n_bars) if collapse_deficits else 0.0
 
+    # Penalize over-transcribed "machine-gun chord chattering" bars where a tab
+    # re-triggers identical chords >= 6 times while the solo waveform shows sustained decay.
+    chatter_excesses = [
+        max(0.0, 1.0 - (b.waveform_attack_count / max(1, b.tab_attack_count)))
+        for b in report.bars
+        if b.waveform_attack_count is not None
+        and b.tab_chord_attack_count >= 6
+        and b.tab_repeat_chord_count >= 4
+        and b.waveform_attack_count <= int(0.50 * b.tab_attack_count)
+        and (b.guitar_db is None or b.guitar_db >= -16.0)
+    ]
+    chatter_penalty = (sum(chatter_excesses) / n_bars) if chatter_excesses else 0.0
+
     score = (
         0.55 * mean_cqt
         + 0.30 * report.mean_jaccard
         + 0.15 * (strong / n_bars)
         - 0.15 * (report.flagged_count / n_bars)
         - 0.10 * collapse_penalty
+        - 0.10 * chatter_penalty
     )
     return round(float(score), 4)
 
@@ -1247,8 +1262,8 @@ def recover_empty_bars_from_master(
     min_master_chroma: float = 0.72,
     recover_degraded: bool = True,
 ) -> list[int]:
-    """Recover dropout, onset-collapsed, or `pitch_mismatch` bars from `original_master_doc`
-    whenever solo-stem audio confirms Master is decisively more accurate.
+    """Recover dropout, onset-collapsed, chord-chattering, or `pitch_mismatch` bars from
+    `original_master_doc` whenever solo-stem audio confirms Master is decisively more accurate.
 
     Recovers bars (not in `skip_bar_indices`) where `original_master_doc` has active notes
     with matching tuning/capo, is unflagged, and satisfies one of:
@@ -1262,6 +1277,11 @@ def recover_empty_bars_from_master(
     3. **Active `pitch_mismatch` (`recover_degraded=True`):** solo audio is active
        (`guitar_db >= -16 dB`), Stem is flagged `pitch_mismatch`, and Master scores
        `chroma_sim >= 0.80` beating Stem by `>= +0.22` CQT.
+    4. **Over-transcribed "machine-gun chord chattering" (`recover_degraded=True`):** solo audio
+       is active (`guitar_db >= -16 dB`), Stem re-triggers chords `>= 6` times (`>= 4` consecutive
+       identical chord repeats and `>= 3x` Master's rhythmic attack density), yet solo waveform
+       transient analysis shows sustained decay (`waveform_attack_count <= 50%` of Stem attacks
+       and `<= master_attacks + 3`) and Master scores `chroma_sim >= 0.80`.
     """
     if doc.num_bars != original_master_doc.num_bars:
         return []
@@ -1326,7 +1346,18 @@ def recover_empty_bars_from_master(
                 and m_score >= 0.80
                 and (m_score - s_score) >= 0.22
             )
-            should_recover = is_onset_collapse or is_pitch_mismatch_win
+            eff_m_attacks = max(1, mb.tab_attack_count + mb.tab_muted_attack_count)
+            is_chord_chattering = (
+                sb.tab_chord_attack_count >= 6
+                and sb.tab_repeat_chord_count >= 4
+                and sb.tab_attack_count >= 3 * eff_m_attacks
+                and (sb.tab_attack_count - eff_m_attacks) >= 4
+                and sb.waveform_attack_count is not None
+                and sb.waveform_attack_count <= int(0.50 * sb.tab_attack_count)
+                and sb.waveform_attack_count <= eff_m_attacks + 3
+                and m_score >= 0.80
+            )
+            should_recover = is_onset_collapse or is_pitch_mismatch_win or is_chord_chattering
         else:
             should_recover = False
 
