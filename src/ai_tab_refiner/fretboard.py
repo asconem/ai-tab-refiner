@@ -354,8 +354,8 @@ def _transition_cost(
         else:
             cost += rest_factor * 0.25 * weights.shift_weight * a_cur
 
-    # 3. String-skip penalty on adjacent single-note lines (including staccato 16th-rest lines)
-    if rest_quarters <= 0.25 and len(prev_voicing) == 1 and len(cur_voicing) == 1:
+    # 3. String-skip penalty on adjacent single-note lines (including staccato 16th/8th-rest lines)
+    if rest_quarters <= 0.50 and len(prev_voicing) == 1 and len(cur_voicing) == 1:
         s_prev, f_prev = prev_voicing[0]
         s_cur, f_cur = cur_voicing[0]
         if (s_prev, f_prev) != (s_cur, f_cur):

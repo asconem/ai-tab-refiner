@@ -32,19 +32,15 @@ Prioritized list of remaining gaps, edge cases, and roadmap items identified acr
   - **Current behavior:** `Guitars [0, 1]` are evaluated and selected as a pair so Lead and Rhythm stay complementary.
   - **Proposed fix:** Keep paired evaluation as default, with an automatic per-track override when one guitar stem beats Master by a wide margin while the other stem significantly trails Master (checking for cross-track duplication before mixing).
 
-- [ ] **6. Optional `--unhalve-tempo` (`2x BPM` grid expansion for half-time AI transcriptions)** *(Medium impact / Medium effort)*
-  - **Current behavior:** When Songsterr AI commits a tempo-octave error during a drumless intro (e.g., *Random Company* locked to `88 BPM` across `177` bars when the drum backbeat snares hit on `0.5, 1.5, 2.5, 3.5` = `176 BPM` beats `2` & `4`), keeping `177` bars preserves 1:1 Songsterr YouTube revision sync on re-import, at the cost of dense 16th/32nd-note notation.
-  - **Proposed fix:** Add an opt-in `--unhalve-tempo` transform for standalone GP8 / `alphaTab` reading that detects half-time snare backbeats (`0.5, 1.5, 2.5, 3.5`), splits each 4/4 bar at `2.0` quarters into two `2x BPM` 4/4 bars (tying midpoint-crossing notes losslessly), and doubles beat durations (`16th -> 8th`).
-
 ---
 
 ## C. Audio-Grounded Refinement (`src/ai_tab_refiner/refine.py`)
 
-- [ ] **7. Expressive bend subtypes (bend-and-release, pre-bend, shorter bends)** *(Low–Medium impact / High effort)*
+- [ ] **6. Expressive bend subtypes (bend-and-release, pre-bend, shorter bends)** *(Low–Medium impact / High effort)*
   - **Current behavior:** `_measure_waveform_bend_semitones` only inserts clean upward hold bends (`+1` / `+2 st`, duration `>= 0.28s`).
   - **Proposed fix:** Model rise-then-fall F0 trajectories (GP8 bend-and-release points), pre-bend releases, and tighter hop windows for faster expressive bends without relaxing false-positive guards.
 
-- [ ] **8. Sub-8th-note `missing_bar_fill` quantization** *(Low impact / Medium effort)*
+- [ ] **7. Sub-8th-note `missing_bar_fill` quantization** *(Low impact / Medium effort)*
   - **Current behavior:** `_quantize_bar_fill` quantizes Basic Pitch notes onto an 8th-note grid (`0.5` quarter notes) without 16th notes or triplets.
   - **Proposed fix:** Support adaptive 16th-note / triplet subdivision when onset density and confidence are high (low priority now that Moises stems + `recover_empty_bars_from_master` handle almost all missing bars).
 
@@ -52,7 +48,7 @@ Prioritized list of remaining gaps, edge cases, and roadmap items identified acr
 
 ## D. Existing Song Backlog (`workspace/`)
 
-- [ ] **9. Re-run `assemble` across all earlier benchmark songs** *(High immediate value / Low effort)*
+- [ ] **8. Re-run `assemble` across all earlier benchmark songs** *(High immediate value / Low effort)*
   - **Current behavior:** Assembled outputs for *Triangle*, *Mosquito Valley Part I*, and *Madhuvan* in `workspace/` predate today's chord-geometry/high-wound fix, onset-collapse & `pitch_mismatch` Master recovery, sustained-median bend guard, and standalone arpeggio grip tracing.
   - **Proposed fix:** Re-run `assemble` on all three songs using cached audio/sync maps/Basic Pitch JSONs and refresh their benchmark metrics in `MEMORY.md`.
 
@@ -60,11 +56,11 @@ Prioritized list of remaining gaps, edge cases, and roadmap items identified acr
 
 ## E. Workflow Automation & Product Roadmap
 
-- [ ] **10. Automated stem separation (`StemSeparator` + Music.ai API)** *(High product impact / Medium effort)*
+- [ ] **9. Automated stem separation (`StemSeparator` + Music.ai API)** *(High product impact / Medium effort)*
   - **Goal:** Replace manual Moises WAV exports with a pluggable `StemSeparator` interface backed by Music.ai API (`Guitar Parts` module: `solo_guitars`, `rhythm_guitars`, `bass`, `drums` at ~`$0.10/min`).
 
-- [ ] **11. Optional zero-click Unlisted YouTube upload (YouTube Data API v3)** *(Medium impact / Medium effort)*
+- [ ] **10. Optional zero-click Unlisted YouTube upload (YouTube Data API v3)** *(Medium impact / Medium effort)*
   - **Goal:** Add optional OAuth 2.0 `videos.insert` (`privacyStatus="unlisted"`, `selfDeclaredMadeForKids=False`) to `prep-stems` for personal power-user runs without manual YouTube Studio uploads.
 
-- [ ] **12. Standalone polyphonic AMT (remove YouTube + Songsterr AI hop)** *(High long-term SaaS impact / High effort)*
+- [ ] **11. Standalone polyphonic AMT (remove YouTube + Songsterr AI hop)** *(High long-term SaaS impact / High effort)*
   - **Goal:** For a public standalone product, replace the YouTube → Songsterr AI step with direct stem-specific polyphonic AMT (Klangio API or self-hosted TART / EGDB electric-guitar transformers + dedicated Bass/Drum AMT) feeding directly into `ai-tab-refiner` + `songsterr-runner`.

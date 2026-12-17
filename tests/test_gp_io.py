@@ -1498,3 +1498,36 @@ class TestMoisesStemPrepAndMerge:
         assert rec == sorted([b_collapse, b_mismatch])
         assert stem_doc.verify_tuning_midi_invariance(0) == []
         assert stem_doc.verify_tie_consistency(0) == []
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_detect_and_unhalve_halftime_tempo_octave_grid(self, tmp_path: Path) -> None:
+        doc = GPDocument.load(WORKSPACE_GP)
+        # Triangle (145+ BPM, normal snares) must NOT be misclassified as half-time
+        assert not doc.detect_halftime_tempo_octave_error()
+        assert doc.auto_unhalve_halftime_grid() is None
+
+        # If Random Company raw fixture is present, verify full detection + 88->176 BPM un-halving
+        rc_raw = Path("workspace/Aqueous-Random_Company-12-14-2026.gp")
+        if rc_raw.exists():
+            rc_doc = GPDocument.load(rc_raw)
+            assert rc_doc.detect_halftime_tempo_octave_error() is True
+            old_drums = len(rc_doc.get_track_notes(3))
+            res = rc_doc.auto_unhalve_halftime_grid()
+            assert res is not None
+            old_b, new_b, tcs = res
+            assert old_b == 177 and new_b == 354
+            assert tcs == [(88.0, 176.0)]
+            assert rc_doc.num_bars == 354
+            assert rc_doc.get_tempo_automations()[0].bpm == 176.0
+            # Unpitched drum hits crossing 2.0 quarters must NOT be duplicated!
+            assert len(rc_doc.get_track_notes(3)) == old_drums
+            # After un-halving, it must NOT re-trigger half-time detection!
+            assert rc_doc.detect_halftime_tempo_octave_error() is False
+            for ti in (0, 1, 2):
+                assert rc_doc.verify_tuning_midi_invariance(ti) == []
+                assert rc_doc.verify_tie_consistency(ti) == []
+            out_gp = tmp_path / "rc_unhalved.gp"
+            rc_doc.save(out_gp)
+            reloaded = GPDocument.load(out_gp)
+            assert reloaded.num_bars == 354
+            assert reloaded.get_tempo_automations()[0].bpm == 176.0

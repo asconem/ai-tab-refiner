@@ -119,6 +119,11 @@ def optimize(
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output .gp file path."),
     max_fret: int = typer.Option(22, "--max-fret", help="Maximum playable fret for candidate voicings."),
     max_span: int = typer.Option(4, "--max-span", help="Maximum non-open chord fret span."),
+    auto_unhalve: bool = typer.Option(
+        True,
+        "--auto-unhalve/--no-auto-unhalve",
+        help="Automatically detect half-time AI tempo-octave errors (e.g. 88->176 BPM) via drum snare backbeats and expand the bar grid.",
+    ),
     top: int = typer.Option(10, "--top", help="Number of biggest fret-jump reductions to display per track."),
 ) -> None:
     """Optimize fretboard fingerings with Viterbi DP while keeping MIDI pitches 100% unchanged."""
@@ -127,6 +132,7 @@ def optimize(
         raise typer.Exit(code=1)
 
     doc = GPDocument.load(gp_file)
+    unhalve_info = doc.auto_unhalve_halftime_grid() if auto_unhalve else None
     if all_fretted:
         track_indices = [t.track_index for t in doc.list_tracks() if t.is_fretted]
         if not track_indices:
@@ -168,8 +174,12 @@ def optimize(
         f"Total relocated notes: [bold green]{total_relocated}[/bold green] / {total_notes} ({reloc_pct:.1f}%)",
         f"Total fret travel: [yellow]{total_before:.1f}[/yellow] -> "
         f"[bold green]{total_after:.1f}[/bold green] (-{travel_delta:.1f} frets, -{travel_pct:.1f}%)",
-        f"Saved: [cyan]{out_path}[/cyan]",
     ]
+    if unhalve_info is not None:
+        ob, nb, tcs = unhalve_info
+        bpm_lbl = ", ".join(f"{o:g}->{n:g} BPM" for o, n in tcs[:3])
+        summary_lines.append(f"Half-time fix: [bold green]{ob} -> {nb} bars[/bold green] ({bpm_lbl})")
+    summary_lines.append(f"Saved: [cyan]{out_path}[/cyan]")
     console.print(Panel("\n".join(summary_lines), title="Fretboard Optimization Complete", expand=False))
 
     if len(results) > 1:
@@ -781,6 +791,11 @@ def assemble(
         "--select-best/--no-select-best",
         help="Compare merged stem tracks vs original master tracks against solo WAVs and automatically keep whichever scores higher.",
     ),
+    auto_unhalve: bool = typer.Option(
+        True,
+        "--auto-unhalve/--no-auto-unhalve",
+        help="Automatically detect half-time AI tempo-octave errors (e.g. 88->176 BPM) via drum snare backbeats and expand the bar grid.",
+    ),
     cache_dir: Path = typer.Option(Path(".cache"), "--cache-dir", help="Cache/report directory."),
 ) -> None:
     """One-command stem finisher: auto-match stem .gp files -> merge -> per-stem refine -> optimize."""
@@ -1101,6 +1116,8 @@ def assemble(
                 f"Track {t_idx} ({part}): {len(ref_res.changes)} audio fix(es) vs {solo_wav.name}"
             )
 
+    unhalve_info = merged_doc.auto_unhalve_halftime_grid() if auto_unhalve else None
+
     fretted = [t.track_index for t in merged_doc.list_tracks() if t.is_fretted]
     opt_res = optimize_tracks(merged_doc, fretted, apply=True) if fretted else []
     reloc = sum(r.relocated_notes for r in opt_res)
@@ -1114,8 +1131,13 @@ def assemble(
         f"Merged stem GPs: [bold green]{len(merge_res.tracks)}[/bold green] "
         + "(" + ", ".join(f"T{t.target_track_idx}<-{Path(t.source_gp).name}[{t.mode}]" for t in merge_res.tracks) + ")",
         f"Final tracks: [bold cyan]{len(merged_doc.list_tracks())}[/bold cyan] | "
+        f"Bars: [bold cyan]{merged_doc.num_bars}[/bold cyan] | "
         f"Fretboard optimized: [green]{reloc}/{tot}[/green] notes relocated across tracks {fretted}",
     ]
+    if unhalve_info is not None:
+        ob, nb, tcs = unhalve_info
+        bpm_lbl = ", ".join(f"{o:g}->{n:g} BPM" for o, n in tcs[:3])
+        details.append(f"Half-time tempo fix: [bold green]{ob} -> {nb} bars[/bold green] ({bpm_lbl})")
     if condense_summary:
         details.append(condense_summary)
     if recovery_summaries:

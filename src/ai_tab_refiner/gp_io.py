@@ -1293,16 +1293,21 @@ class GPDocument:
             if abs(self._rhythm_quarters(rid) - duration_quarters) < 1e-4:
                 return rid
 
-        # Standard non-tuplet mapping
+        # Standard non-tuplet mapping (including double-dotted values and 32nd notes)
         mapping: dict[float, tuple[str, int]] = {
             4.0: ("Whole", 0),
+            3.5: ("Half", 2),
             3.0: ("Half", 1),
             2.0: ("Half", 0),
+            1.75: ("Quarter", 2),
             1.5: ("Quarter", 1),
             1.0: ("Quarter", 0),
+            0.875: ("Eighth", 2),
             0.75: ("Eighth", 1),
             0.5: ("Eighth", 0),
+            0.375: ("16th", 1),
             0.25: ("16th", 0),
+            0.125: ("32nd", 0),
         }
         closest = min(mapping.keys(), key=lambda k: abs(k - duration_quarters))
         note_val, dots = mapping[closest]
@@ -1421,6 +1426,436 @@ class GPDocument:
         if violations:
             raise RuntimeError(f"Post-bar-fill tuning invariant failed: {violations[:3]}")
         return inserted_notes
+
+    def detect_halftime_tempo_octave_error(self, max_bpm: float = 110.0) -> bool:
+        """Return `True` when Songsterr AI committed a half-time tempo-octave error (e.g. `88 BPM` for `176 BPM`).
+
+        Detects scores written in 4/4 at `<= max_bpm` where the Drum track's snare backbeats
+        (MIDI 38/40) land predominantly on the 8th-note off-beats (`0.5, 1.5, 2.5, 3.5` quarters)
+        rather than the standard quarter-note backbeats (`1.0, 3.0`), while leaving genuine
+        slow/mid-tempo grooves (e.g. `93 BPM` with snares on beats `1.0` and `3.0`) untouched.
+        """
+        if self.num_bars < 8:
+            return False
+
+        tempos = self.get_tempo_automations()
+        if not tempos:
+            return False
+        if any(t.bpm > max_bpm or t.bpm < 45.0 for t in tempos):
+            return False
+
+        master_bars = self.get_master_bars()
+        if not master_bars or any(abs(mb.quarter_length - 4.0) > 1e-4 for mb in master_bars):
+            return False
+
+        drum_indices = [
+            t.track_index
+            for t in self.list_tracks()
+            if "drum" in t.instrument_type.lower() or (bool(t.tuning) and all(v == 0 for v in t.tuning))
+        ]
+        if not drum_indices:
+            return False
+
+        by_bar: dict[int, list[BeatRecord]] = defaultdict(list)
+        for bt in self.get_track_beats(drum_indices[0], include_rests=True):
+            by_bar[bt.bar_index].append(bt)
+
+        offbeat_snares = 0
+        onbeat_snares = 0
+        snare_bars = 0
+        for bl in by_bar.values():
+            q = 0.0
+            bar_has_snare = False
+            for bt in bl:
+                for n in bt.notes:
+                    pitch = n.fret if n.midi == 0 else n.midi
+                    if pitch in (38, 40):
+                        bar_has_snare = True
+                        mod = q % 1.0
+                        if abs(mod - 0.5) <= 0.04:
+                            offbeat_snares += 1
+                        elif mod <= 0.04 or mod >= 0.96:
+                            onbeat_snares += 1
+                q += bt.duration_quarters
+            if bar_has_snare:
+                snare_bars += 1
+
+        if snare_bars < 12 or offbeat_snares < 24:
+            return False
+        return offbeat_snares >= max(1, onbeat_snares) * 1.6
+
+    def unhalve_halftime_grid(self) -> tuple[int, int, list[tuple[float, float]]]:
+        """Losslessly expand a half-time 4/4 score (`N` bars at `B` BPM -> `2N` bars at `2B` BPM).
+
+        Splits every 4/4 `<MasterBar>` at the `2.0`-quarter midpoint into two 4/4 `<MasterBar>`s,
+        doubles every beat's rhythmic value (`16th -> 8th`, `32nd -> 16th`, preserving tuplets and
+        dots), splits & ties pitched notes crossing the `2.0`-quarter midpoint (converting midpoint
+        overhang on unpitched `drumKit` tracks into trailing rests so percussion hits never double-fire),
+        allocates unique `<Bar id>` and `<Voice id>` per measure, and doubles all Tempo automations.
+
+        Returns `(old_bars, new_bars, [(old_bpm, new_bpm), ...])`.
+        """
+        master_bars_c = self.root.find("MasterBars")
+        bars_c = self.root.find("Bars")
+        voices_c = self.root.find("Voices")
+        beats_c = self.root.find("Beats")
+        notes_c = self.root.find("Notes")
+        rhythms_c = self.root.find("Rhythms")
+        assert (
+            master_bars_c is not None
+            and bars_c is not None
+            and voices_c is not None
+            and beats_c is not None
+            and notes_c is not None
+            and rhythms_c is not None
+        )
+
+        orig_mbs = list(master_bars_c.findall("MasterBar"))
+        old_num_bars = len(orig_mbs)
+        if old_num_bars == 0:
+            return 0, 0, []
+        for mb_info in self.get_master_bars():
+            if abs(mb_info.quarter_length - 4.0) > 1e-4:
+                raise ValueError("unhalve_halftime_grid requires 4/4 (4.0-quarter) bars")
+
+        tracks = self.list_tracks()
+        is_percussion_track = {
+            t.track_index: (
+                "drum" in t.instrument_type.lower()
+                or (bool(t.tuning) and all(v == 0 for v in t.tuning))
+            )
+            for t in tracks
+        }
+
+        next_bar_id = max(self._bars_by_id.keys(), default=-1) + 1
+        next_voice_id = max(self._voices_by_id.keys(), default=-1) + 1
+        next_beat_id = max(self._beats_by_id.keys(), default=-1) + 1
+        next_note_id = max(self._notes_by_id.keys(), default=-1) + 1
+        next_rhythm_id = max(self._rhythms_by_id.keys(), default=-1) + 1
+
+        double_note_val = {
+            "64th": "32nd",
+            "32nd": "16th",
+            "16th": "Eighth",
+            "Eighth": "Quarter",
+            "Quarter": "Half",
+            "Half": "Whole",
+        }
+        doubled_rhythm_cache: dict[int, int] = {}
+
+        def get_doubled_rhythm_id(orig_rid: int) -> int:
+            nonlocal next_rhythm_id
+            if orig_rid in doubled_rhythm_cache:
+                return doubled_rhythm_cache[orig_rid]
+            orig_r = self._rhythms_by_id[orig_rid]
+            nv_text = (orig_r.findtext("NoteValue") or "").strip()
+            if nv_text in double_note_val and orig_r.find("PrimaryTuplet") is not None:
+                cloned_r = deepcopy(orig_r)
+                nid = next_rhythm_id
+                next_rhythm_id += 1
+                cloned_r.attrib["id"] = str(nid)
+                nv_el = cloned_r.find("NoteValue")
+                assert nv_el is not None
+                nv_el.text = double_note_val[nv_text]
+                cloned_r.tail = "\n    "
+                rhythms_c.append(cloned_r)
+                self._rhythms_by_id[nid] = cloned_r
+                doubled_rhythm_cache[orig_rid] = nid
+                return nid
+            if nv_text in double_note_val:
+                target_q = 2.0 * self._rhythm_quarters(orig_rid)
+                if target_q <= 4.0 + 1e-4:
+                    cloned_r = deepcopy(orig_r)
+                    nid = next_rhythm_id
+                    next_rhythm_id += 1
+                    cloned_r.attrib["id"] = str(nid)
+                    nv_el = cloned_r.find("NoteValue")
+                    assert nv_el is not None
+                    nv_el.text = double_note_val[nv_text]
+                    cloned_r.tail = "\n    "
+                    rhythms_c.append(cloned_r)
+                    self._rhythms_by_id[nid] = cloned_r
+                    doubled_rhythm_cache[orig_rid] = nid
+                    return nid
+            rid = self._get_or_create_rhythm(min(4.0, 2.0 * self._rhythm_quarters(orig_rid)))
+            doubled_rhythm_cache[orig_rid] = rid
+            return rid
+
+        valid_chunks = (4.0, 3.5, 3.0, 2.0, 1.75, 1.5, 1.0, 0.875, 0.75, 0.5, 0.375, 0.25, 0.125)
+
+        def split_quarters(dur_q: float) -> list[float]:
+            out: list[float] = []
+            rem = round(dur_q, 5)
+            while rem > 1e-4:
+                ch = next((c for c in valid_chunks if c <= rem + 1e-4), 0.125)
+                out.append(ch)
+                rem = round(rem - ch, 5)
+            return out
+
+        def make_beat_clone(template_beat: etree._Element, rid: int, note_ids: list[int] | None) -> int:
+            nonlocal next_beat_id
+            bid = next_beat_id
+            next_beat_id += 1
+            b_el = deepcopy(template_beat)
+            b_el.attrib["id"] = str(bid)
+            r_el = b_el.find("Rhythm")
+            if r_el is None:
+                r_el = etree.SubElement(b_el, "Rhythm")
+            r_el.attrib["ref"] = str(rid)
+            n_el = b_el.find("Notes")
+            if note_ids:
+                if n_el is None:
+                    n_el = etree.SubElement(b_el, "Notes")
+                n_el.text = " ".join(str(x) for x in note_ids)
+            elif n_el is not None:
+                b_el.remove(n_el)
+            b_el.tail = "\n    "
+            beats_c.append(b_el)
+            self._beats_by_id[bid] = b_el
+            return bid
+
+        def make_rest_beat(dur_q: float) -> int:
+            nonlocal next_beat_id
+            rid = self._get_or_create_rhythm(dur_q)
+            bid = next_beat_id
+            next_beat_id += 1
+            b_el = etree.SubElement(beats_c, "Beat", id=str(bid))
+            etree.SubElement(b_el, "Rhythm", ref=str(rid))
+            dyn = etree.SubElement(b_el, "Dynamic")
+            dyn.text = "MF"
+            b_el.tail = "\n    "
+            self._beats_by_id[bid] = b_el
+            return bid
+
+        def split_voice_xml(orig_vid: int, is_perc: bool) -> tuple[int, int]:
+            nonlocal next_voice_id, next_note_id
+            if orig_vid < 0:
+                return -1, -1
+            orig_v = self._voices_by_id[orig_vid]
+            beat_toks = (orig_v.findtext("Beats") or "").split()
+            if not beat_toks:
+                va_id = next_voice_id
+                vb_id = next_voice_id + 1
+                next_voice_id += 2
+                for nvid in (va_id, vb_id):
+                    nv = deepcopy(orig_v)
+                    nv.attrib["id"] = str(nvid)
+                    nv.tail = "\n    "
+                    voices_c.append(nv)
+                    self._voices_by_id[nvid] = nv
+                return va_id, vb_id
+
+            beats_a: list[int] = []
+            beats_b: list[int] = []
+            q = 0.0
+            for b_tok in beat_toks:
+                orig_bid = int(b_tok)
+                orig_b = self._beats_by_id[orig_bid]
+                r_el = orig_b.find("Rhythm")
+                orig_rid = int(r_el.attrib["ref"]) if (r_el is not None and "ref" in r_el.attrib) else 0
+                dq = self._rhythm_quarters(orig_rid)
+                q_end = q + dq
+                orig_nids = [int(x) for x in (orig_b.findtext("Notes") or "").split()]
+
+                if q_end <= 2.0 + 1e-4:
+                    new_rid = get_doubled_rhythm_id(orig_rid)
+                    beats_a.append(make_beat_clone(orig_b, new_rid, orig_nids if orig_nids else None))
+                elif q >= 2.0 - 1e-4:
+                    new_rid = get_doubled_rhythm_id(orig_rid)
+                    beats_b.append(make_beat_clone(orig_b, new_rid, orig_nids if orig_nids else None))
+                else:
+                    # Crosses the 2.0-quarter midpoint -> split into Half-Bar A and Half-Bar B
+                    left_chunks = split_quarters(2.0 * (2.0 - q))
+                    right_chunks = split_quarters(2.0 * (q_end - 2.0))
+                    if not orig_nids:
+                        for ch in left_chunks:
+                            beats_a.append(make_beat_clone(orig_b, self._get_or_create_rhythm(ch), None))
+                        for ch in right_chunks:
+                            beats_b.append(make_beat_clone(orig_b, self._get_or_create_rhythm(ch), None))
+                    elif is_perc:
+                        # Unpitched percussion hits trigger once at q; right overhang becomes rest(s)
+                        for ci, ch in enumerate(left_chunks):
+                            beats_a.append(
+                                make_beat_clone(
+                                    orig_b,
+                                    self._get_or_create_rhythm(ch),
+                                    orig_nids if ci == 0 else None,
+                                )
+                            )
+                        for ch in right_chunks:
+                            beats_b.append(make_beat_clone(orig_b, self._get_or_create_rhythm(ch), None))
+                    else:
+                        all_chunks = [(0, ch) for ch in left_chunks] + [(1, ch) for ch in right_chunks]
+                        total_k = len(all_chunks)
+                        per_chunk_nids: list[list[int]] = [[] for _ in range(total_k)]
+                        for onid in orig_nids:
+                            orig_n = self._notes_by_id[onid]
+                            orig_tie = orig_n.find("Tie")
+                            was_orig = orig_tie is not None and orig_tie.attrib.get("origin") == "true"
+                            was_dest = orig_tie is not None and orig_tie.attrib.get("destination") == "true"
+                            for ck in range(total_k):
+                                cn = deepcopy(orig_n)
+                                nnid = next_note_id
+                                next_note_id += 1
+                                cn.attrib["id"] = str(nnid)
+                                c_orig = True if (ck < total_k - 1) else was_orig
+                                c_dest = True if (ck > 0) else was_dest
+                                t_el = cn.find("Tie")
+                                if c_orig or c_dest:
+                                    if t_el is None:
+                                        t_el = etree.SubElement(cn, "Tie")
+                                    t_el.attrib["origin"] = "true" if c_orig else "false"
+                                    t_el.attrib["destination"] = "true" if c_dest else "false"
+                                elif t_el is not None:
+                                    cn.remove(t_el)
+                                if ck > 0:
+                                    acc = cn.find("Accent")
+                                    if acc is not None:
+                                        cn.remove(acc)
+                                    leg = cn.find("Legato")
+                                    if leg is not None and leg.attrib.get("destination") == "true":
+                                        leg.attrib["destination"] = "false"
+                                if ck < total_k - 1:
+                                    leg = cn.find("Legato")
+                                    if leg is not None and leg.attrib.get("origin") == "true":
+                                        leg.attrib["origin"] = "false"
+                                cn.tail = "\n    "
+                                notes_c.append(cn)
+                                self._notes_by_id[nnid] = cn
+                                per_chunk_nids[ck].append(nnid)
+
+                        for ck, (half_idx, ch) in enumerate(all_chunks):
+                            nbid = make_beat_clone(orig_b, self._get_or_create_rhythm(ch), per_chunk_nids[ck])
+                            if half_idx == 0:
+                                beats_a.append(nbid)
+                            else:
+                                beats_b.append(nbid)
+                q = q_end
+
+            if beats_a and not beats_b:
+                beats_b.append(make_rest_beat(4.0))
+            elif beats_b and not beats_a:
+                beats_a.append(make_rest_beat(4.0))
+
+            va_id = next_voice_id
+            vb_id = next_voice_id + 1
+            next_voice_id += 2
+            for nvid, b_list in ((va_id, beats_a), (vb_id, beats_b)):
+                nv = etree.SubElement(voices_c, "Voice", id=str(nvid))
+                be = etree.SubElement(nv, "Beats")
+                be.text = " ".join(str(x) for x in b_list)
+                nv.tail = "\n    "
+                self._voices_by_id[nvid] = nv
+            return va_id, vb_id
+
+        new_mbs: list[etree._Element] = []
+        for orig_mb in orig_mbs:
+            orig_bar_ids = [int(x) for x in (orig_mb.findtext("Bars") or "").split()]
+            bar_ids_a: list[int] = []
+            bar_ids_b: list[int] = []
+
+            for t_pos, obar_id in enumerate(orig_bar_ids):
+                orig_bar_el = self._bars_by_id[obar_id]
+                v_toks = (orig_bar_el.findtext("Voices") or "-1 -1 -1 -1").split()
+                vids_a: list[int] = []
+                vids_b: list[int] = []
+                is_perc = is_percussion_track.get(t_pos, False)
+                for v_tok in v_toks:
+                    va, vb = split_voice_xml(int(v_tok), is_perc)
+                    vids_a.append(va)
+                    vids_b.append(vb)
+
+                ba_id = next_bar_id
+                bb_id = next_bar_id + 1
+                next_bar_id += 2
+                for nbid, v_list in ((ba_id, vids_a), (bb_id, vids_b)):
+                    nb_el = deepcopy(orig_bar_el)
+                    nb_el.attrib["id"] = str(nbid)
+                    ve = nb_el.find("Voices")
+                    if ve is None:
+                        ve = etree.SubElement(nb_el, "Voices")
+                    ve.text = " ".join(str(x) for x in v_list)
+                    nb_el.tail = "\n    "
+                    bars_c.append(nb_el)
+                    self._bars_by_id[nbid] = nb_el
+                bar_ids_a.append(ba_id)
+                bar_ids_b.append(bb_id)
+
+            mb_a = deepcopy(orig_mb)
+            mb_b = deepcopy(orig_mb)
+            # Keep section labels on Half-Bar A only; split repeat start/end cleanly
+            sec_b = mb_b.find("Section")
+            if sec_b is not None:
+                mb_b.remove(sec_b)
+            rep_a = mb_a.find("Repeat")
+            if rep_a is not None and rep_a.attrib.get("end") == "true":
+                rep_a.attrib["end"] = "false"
+            rep_b = mb_b.find("Repeat")
+            if rep_b is not None and rep_b.attrib.get("start") == "true":
+                rep_b.attrib["start"] = "false"
+
+            mb_a_bars = mb_a.find("Bars")
+            mb_b_bars = mb_b.find("Bars")
+            assert mb_a_bars is not None and mb_b_bars is not None
+            mb_a_bars.text = " ".join(str(x) for x in bar_ids_a)
+            mb_b_bars.text = " ".join(str(x) for x in bar_ids_b)
+            mb_a.tail = "\n    "
+            mb_b.tail = "\n    "
+            new_mbs.append(mb_a)
+            new_mbs.append(mb_b)
+
+        for old_mb in orig_mbs:
+            master_bars_c.remove(old_mb)
+        for nmb in new_mbs:
+            master_bars_c.append(nmb)
+
+        # Update all <Automation> bar indices/positions and double Tempo BPMs
+        tempo_changes: list[tuple[float, float]] = []
+        for auto_el in self.root.findall(".//Automations/Automation"):
+            bar_el = auto_el.find("Bar")
+            pos_el = auto_el.find("Position")
+            if bar_el is not None and bar_el.text is not None:
+                old_b = int(bar_el.text.strip())
+                old_p = float((pos_el.text or "0").strip()) if pos_el is not None else 0.0
+                if old_p >= 0.5:
+                    new_b = 2 * old_b + 1
+                    new_p = max(0.0, 2.0 * (old_p - 0.5))
+                else:
+                    new_b = 2 * old_b
+                    new_p = 2.0 * old_p
+                bar_el.text = str(new_b)
+                if pos_el is not None:
+                    pos_el.text = "0" if abs(new_p) < 1e-6 else f"{new_p:g}"
+
+            if (auto_el.findtext("Type") or "").strip() == "Tempo":
+                val_el = auto_el.find("Value")
+                if val_el is not None and val_el.text:
+                    parts = val_el.text.strip().split()
+                    if parts:
+                        old_bpm = float(parts[0])
+                        unit = parts[1] if len(parts) > 1 else "2"
+                        new_bpm = round(2.0 * old_bpm, 3)
+                        bpm_str = str(int(new_bpm)) if abs(new_bpm - round(new_bpm)) < 1e-6 else f"{new_bpm:g}"
+                        val_el.text = f"{bpm_str} {unit}"
+                        tempo_changes.append((old_bpm, new_bpm))
+
+        self._reindex()
+        for t in self.list_tracks():
+            if t.is_fretted:
+                inv = self.verify_tuning_midi_invariance(t.track_index)
+                if inv:
+                    raise RuntimeError(f"Unhalved track {t.track_index} failed MIDI invariance: {inv[:3]}")
+                ties = self.verify_tie_consistency(t.track_index)
+                if ties:
+                    raise RuntimeError(f"Unhalved track {t.track_index} failed tie consistency: {ties[:3]}")
+
+        return old_num_bars, len(new_mbs), tempo_changes
+
+    def auto_unhalve_halftime_grid(self, max_bpm: float = 110.0) -> tuple[int, int, list[tuple[float, float]]] | None:
+        """Detect and automatically fix a half-time tempo-octave error (`88 -> 176 BPM`), or return `None`."""
+        if not self.detect_halftime_tempo_octave_error(max_bpm=max_bpm):
+            return None
+        return self.unhalve_halftime_grid()
 
     def serialize_gpif(self) -> bytes:
         """Serialize the in-memory GPIF XML tree to UTF-8 bytes."""

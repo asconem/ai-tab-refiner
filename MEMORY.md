@@ -30,8 +30,8 @@ Isolating instrument stems **before** AI transcription (anchored with `-6 dB` dr
   - Fixed `TrackInfo.is_fretted` (`gp_io.py`) to exclude GP8 camelCase keyboard/synth types (`acousticPiano`, `electricPiano`, `electricOrgan`, `leadSynthesizer`) so Piano/Organ/Synth tracks are never mistaken for guitars or fretboard-optimized.
   - Added legato exclusion + ascending-step next-note onset-bleed guard to `bend_insertion` (`refine.py`), eliminating 22 false bends on ascending lead runs (`E5 -> F#5`, `D4 -> E4`) and leaving 8 surgical Lead fixes (7 bends + 1 pitch fix).
 
-### 4. Aqueous — *Random Company* (`LpFV7xm8MEc`, `177` bars, `88 BPM` half-time lock of `176 BPM`, 8 tracks incl. Piano Upper/Lower & Synth)
-- **Output:** `workspace/Aqueous-Random_Company-12-14-2026-moises-assembled.gp` (`alphaTab OK`, all `11` companion ZIP files byte-identical, `0` tuning/MIDI errors, `0` tie errors, `0` open-bends / multi-skip / wide / muddy-claw chords, `2,178/6,420` fretted notes relocated across Tracks `[0, 1, 2]`).
+### 4. Aqueous — *Random Company* (`LpFV7xm8MEc`, `354` bars @ `176 BPM` auto-unhalved from Songsterr's `177`-bar `88 BPM` lock, 8 tracks incl. Piano Upper/Lower & Synth)
+- **Output:** `workspace/Aqueous-Random_Company-12-14-2026-moises-assembled.gp` (`alphaTab OK`, `songsterr-runner` aligned, all `11` companion ZIP files byte-identical, `0` tuning/MIDI errors, `0` tie errors, `0` open-bends / multi-skip / wide / muddy-claw chords, `354` bars at true **`176 BPM`**).
 - **Automated Best-Source Selection & Recovery (Post-QA Overhaul):**
   - All 3 stem `.gp` files locked 1:1 to Master's `177`-bar 4/4 grid (`exact_transplant`; Songsterr AI locked onto `88 BPM` half-time during the 44s drumless intro chord pulse, placing 2-and-4 snare backbeats at `0.5, 1.5, 2.5, 3.5` quarters).
   - **Guitars (`T0+T1`): Kept Moises Stems** (`0.859` vs. Master `0.817` under onset-collapse-aware scoring); Solo Lead vs `lead.wav` score `0.828 -> 0.889` (Jaccard `0.777 -> 0.829`, CQT **`0.873 -> 0.920`**, strong **`159/177 -> 170/177`**, flagged **`10 -> 1`**); Solo Rhythm vs `rhythm.wav` score `0.769 -> 0.840` (Jaccard `0.683 -> 0.762`, CQT **`0.844 -> 0.885`**, strong **`164/177 -> 173/177`**, flagged **`12 -> 1`**, **`0` `pitch_mismatch` flags**); condensed `9` non-overlapping bars from `rhythm.gp`'s secondary layer into `T0` while blocking `2` silent-Lead bars (`60–61`, `lead.wav < -36 dB`) from polluting Lead.
@@ -41,6 +41,7 @@ Isolating instrument stems **before** AI transcription (anchored with `-6 dB` dr
   - Fixed `fretboard.py`'s `by_string` inverted-reach loop to check all string pairs `(i < j)` (exempting compact upper-string F-shape major triads `x-x-7-6-5-5`), added `chord_high_wound_weight = 2.6` against 3+ note chords on `Low E`/`A` at `fret >= 10` (eliminating `29/30` muddy claw chords like Bar 22's `E:13/A:12/D:10/G:10` -> `x-x-3-2-1-1`), and extended single-note string-skip continuity across `<= 0.25` qtr staccato rests.
   - Added `tab_attack_count` / `audio_attack_count` onset-cluster tracking (`ears.py`) + onset-collapse penalty in `score_audit_report` (`merge.py`) so sparse 2-half-note bars can no longer masquerade as `0.91` CQT matches when 16 notes were played.
   - Upgraded `recover_empty_bars_from_master` to also recover severe onset-collapsed and `pitch_mismatch` bars, added silent-Lead (`< -30 dB`) protection to `condense_guitar_layers`, reordered `assemble` so `refine` runs *after* `--select-best` on the winning tracks (`protected_ghost_bars`), and added cross-string previous-note arpeggio ring-out rejection + sustained median/YIN stability checks to `bend_insertion` (`0` false bends).
+  - Added automatic half-time tempo-octave detection & lossless `2x BPM` bar-grid expansion (`detect_halftime_tempo_octave_error`, `auto_unhalve_halftime_grid` in `gp_io.py`, enabled by default in `assemble` and `optimize`): detects snare backbeats landing on 8th-note off-beats (`0.5, 1.5, 2.5, 3.5` vs `1.0, 3.0`), splits every 4/4 bar at `2.0` quarters into two `2x BPM` 4/4 bars (`177 -> 354` bars, `88 -> 176 BPM`, `16th -> 8th`), ties midpoint-crossing pitched notes while preventing duplicate drum hits, and leaves genuine mid-tempo songs (e.g. *Mosquito Valley* `93 BPM`) untouched.
 
 ## Key Engineering Decisions & Guardrails
 - **Lossless GP8 Round-Trip:** Only `Content/score.gpif` is edited; all 11 companion ZIP files remain byte-identical. Every `<MasterBar>` slot must reference unique `<Bar id>` and `<Voice id>` (sharing `<Bar id>` crashes `alphaTab`).
@@ -58,7 +59,7 @@ Isolating instrument stems **before** AI transcription (anchored with `-6 dB` dr
   - Automatically deduplicates multi-track stem exports, folds non-overlapping clean intros/arpeggios/twin-guitar harmonies back into Lead + Rhythm, preserves richer master articulations when ordered MIDI sequences match, and removes extra split tracks cleanly.
 - **Best-Source Selection (`score_audit_report` + `restore_track_from_master`):**
   - Always evaluates Master vs. Stem candidates against solo Moises WAVs so `assemble` never regresses a stronger master track.
-- **Test Coverage:** `35/35` unit and real-file integration tests passing in `tests/test_gp_io.py`.
+- **Test Coverage:** `36/36` unit and real-file integration tests passing in `tests/test_gp_io.py`.
 
 ## User Preferences
 - **Always choose the highest-accuracy output automatically** (build accuracy selection directly into decisioning logic rather than asking the user to manually triage noisy flag lists).
