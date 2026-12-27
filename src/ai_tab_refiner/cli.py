@@ -565,6 +565,11 @@ def refine(
     min_fill_conf: float = typer.Option(0.50, "--min-fill-conf", help="Min Basic Pitch confidence for empty-bar fills."),
     no_pitch: bool = typer.Option(False, "--no-pitch", help="Disable pitch correction pass."),
     no_ghost: bool = typer.Option(False, "--no-ghost", help="Disable ghost-note deletion pass."),
+    no_declutter: bool = typer.Option(
+        False,
+        "--no-declutter",
+        help="Disable fast-strum keyboard-bleed chord de-cluttering pass.",
+    ),
     no_bends: bool = typer.Option(False, "--no-bends", help="Disable waveform bend insertion pass."),
     no_fills: bool = typer.Option(False, "--no-fills", help="Disable empty-bar fill pass."),
     cache_dir: Path = typer.Option(Path(".cache"), "--cache-dir", help="Cache/report directory."),
@@ -617,6 +622,7 @@ def refine(
     cfg = RefineConfig(
         enable_pitch_correction=not no_pitch,
         enable_ghost_deletion=not no_ghost,
+        enable_chord_declutter=not no_declutter,
         enable_bend_insertion=not no_bends,
         enable_bar_fills=not no_fills,
         min_pitch_confidence=min_pitch_conf,

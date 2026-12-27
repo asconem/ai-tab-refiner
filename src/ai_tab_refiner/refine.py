@@ -4,15 +4,18 @@ Every proposed or applied musical fix MUST be backed by concrete evidence from
 the isolated guitar stem (`guitar.wav`) and Basic Pitch ONNX transcription, and
 logged in a bar-by-bar diff report (`RefineResult`).
 
-Four conservative passes are supported:
+Five conservative passes are supported:
 1. `pitch_correction`: Fixes clear 1-2 fret or octave transcription errors on
    single non-bended, non-tied notes where isolated audio strongly disagrees
    with the tab and presents an unambiguous alternative pitch.
 2. `ghost_note_deletion`: Removes non-tied notes in beats where both Basic
    Pitch and the isolated guitar waveform RMS confirm true silence.
-3. `bend_insertion`: Detects genuine >= half-step upward guitar bends via
+3. `chord_declutter`: Strips low-CQT keyboard/sibling-bleed non-root extension
+   tones from rapid (`>= 150 BPM` 8th-note) 4-5 note non-barre guitar strums,
+   simplifying unnatural keyboard clusters to clean 3-note guitar triads/shells.
+4. `bend_insertion`: Detects genuine >= half-step upward guitar bends via
    waveform F0 tracking (`librosa.yin`) on sustained single notes.
-4. `missing_bar_fill`: Populates completely empty bars (empty across all
+5. `missing_bar_fill`: Populates completely empty bars (empty across all
    context guitar tracks) where clear guitar audio is present, quantizing
    onto a clean eighth-note grid.
 """
@@ -26,6 +29,7 @@ import math
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+import warnings
 
 import librosa
 import numpy as np
@@ -42,6 +46,7 @@ from ai_tab_refiner.ears import (
     load_mono_audio_cached,
     transcribe_stem_basic_pitch,
 )
+from ai_tab_refiner.fretboard import is_index_rooted_barre
 from ai_tab_refiner.gp_io import (
     BarFill,
     BarFillBeat,
@@ -62,6 +67,7 @@ class RefineConfig:
 
     enable_pitch_correction: bool = True
     enable_ghost_deletion: bool = True
+    enable_chord_declutter: bool = True
     enable_bend_insertion: bool = True
     enable_bar_fills: bool = True
 
@@ -74,6 +80,12 @@ class RefineConfig:
 
     ghost_rms_db_threshold: float = -42.0
     ghost_audio_note_floor: float = 0.20
+
+    declutter_min_bpm: float = 150.0
+    declutter_max_eff_quarters: float = 0.55
+    declutter_max_beat_sec: float = 0.24
+    declutter_max_ext_cqt: float = 0.36
+    declutter_max_ext_ratio: float = 0.55
 
     min_bend_duration_sec: float = 0.25
     min_bend_semitones: float = 0.85
@@ -98,7 +110,7 @@ class RefineConfig:
 class RefineChange:
     """Single logged bar-level or note-level audio-grounded change."""
 
-    kind: str  # pitch_correction | ghost_note_deletion | bend_insertion | missing_bar_fill
+    kind: str  # pitch_correction | ghost_note_deletion | chord_declutter | bend_insertion | missing_bar_fill
     bar_index: int  # 0-based
     timestamp_sec: float
     before: str
@@ -174,6 +186,234 @@ def _closest_string_fret(
     if best is None:
         return None
     return best[1], best[2]
+
+
+def _local_window_chroma_unit(
+    audio_mono: np.ndarray | None,
+    sr: int | None,
+    start_sec: float,
+    end_sec: float,
+    fallback_vec: np.ndarray,
+) -> np.ndarray:
+    """Compute unit-normalized 12-bin CQT chroma around `[start_sec, end_sec]`, falling back cleanly."""
+    if audio_mono is None or sr is None or len(audio_mono) == 0:
+        return fallback_vec
+    mid = 0.5 * (start_sec + end_sec)
+    half = max(0.22, 0.5 * (end_sec - start_sec) + 0.04)
+    i0 = max(0, int((mid - half) * sr))
+    i1 = min(len(audio_mono), int((mid + half) * sr))
+    seg = audio_mono[i0:i1]
+    if len(seg) < 2048:
+        return fallback_vec
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        cqt = librosa.feature.chroma_cqt(
+            y=seg,
+            sr=sr,
+            hop_length=256,
+            fmin=float(librosa.note_to_hz("C2")),
+            n_octaves=5,
+        )
+    if cqt.size == 0:
+        return fallback_vec
+    vec = np.mean(cqt, axis=1)
+    nrm = float(np.linalg.norm(vec))
+    return (vec / nrm) if nrm > 1e-9 else fallback_vec
+
+
+def _has_fast_idiomatic_4plus_voicing(
+    midis: Sequence[int],
+    tuning: Sequence[int],
+    capo: int,
+    *,
+    max_fret: int = 22,
+) -> bool:
+    """Return True if a 4-5 note chord admits a standard fast-strum barre, open grip, pure triad, or jangle drone."""
+    if not tuning:
+        return True
+    uniq_m = sorted(set(midis))
+    pcs = {m % 12 for m in midis}
+    if len(pcs) <= 2:
+        return True
+    pos_ivs = [uniq_m[k + 1] - uniq_m[k] for k in range(len(uniq_m) - 1)]
+    min_iv = min(pos_ivs) if pos_ivs else 99
+    if len(pcs) <= 3 and min_iv >= 3:
+        return True
+
+    n = len(midis)
+    num_s = len(tuning)
+    opts: list[list[tuple[int, int]]] = []
+    for m in midis:
+        m_opts = [
+            (s, m - om - capo)
+            for s, om in enumerate(tuning)
+            if 0 <= (m - om - capo) <= max_fret
+        ]
+        if not m_opts:
+            return False
+        opts.append(m_opts)
+
+    found = False
+
+    def dfs(idx: int, used_s: set[int], cur: list[tuple[int, int]]) -> None:
+        nonlocal found
+        if found:
+            return
+        if idx == n:
+            by_s = sorted(cur)
+            s_indices = [s for s, _ in by_s]
+            max_gap = max(
+                s_indices[k + 1] - s_indices[k] - 1 for k in range(len(s_indices) - 1)
+            )
+            if max_gap > 1:
+                return
+            if (
+                max_gap == 1
+                and len(by_s) >= 3
+                and (s_indices[1] - s_indices[0]) == 1
+                and any(
+                    (s_indices[k + 1] - s_indices[k]) > 1
+                    for k in range(1, len(s_indices) - 1)
+                )
+            ):
+                return
+            fretted = [f for _, f in by_s if f > 0]
+            has_open = any(f == 0 for _, f in by_s)
+            if not fretted:
+                found = True
+                return
+            min_f, max_f = min(fretted), max(fretted)
+            span = max_f - min_f
+            if max_f <= 3 and max_gap == 0:
+                found = True
+                return
+            if not has_open and is_index_rooted_barre(by_s, min_f, span):
+                found = True
+                return
+            if (
+                has_open
+                and max_f <= 10
+                and span <= 1
+                and max_gap == 0
+                and all(s >= num_s - 2 for s, f in by_s if f == 0)
+            ):
+                found = True
+                return
+            return
+        for s, f in opts[idx]:
+            if s not in used_s:
+                used_s.add(s)
+                cur.append((s, f))
+                dfs(idx + 1, used_s, cur)
+                cur.pop()
+                used_s.remove(s)
+
+    dfs(0, set(), [])
+    return found
+
+
+def _has_clean_contiguous_voicing(
+    midis: Sequence[int],
+    tuning: Sequence[int],
+    capo: int,
+    *,
+    max_span: int = 3,
+    max_fret: int = 22,
+) -> bool:
+    """Return True if `midis` admits a 0-gap contiguous-string guitar voicing with `span <= max_span`."""
+    n = len(midis)
+    if n < 2 or not tuning:
+        return False
+    opts: list[list[tuple[int, int]]] = []
+    for m in midis:
+        m_opts = [
+            (s, m - om - capo)
+            for s, om in enumerate(tuning)
+            if 0 <= (m - om - capo) <= max_fret
+        ]
+        if not m_opts:
+            return False
+        opts.append(m_opts)
+
+    ok = False
+
+    def dfs(idx: int, used_s: set[int], cur: list[tuple[int, int]]) -> None:
+        nonlocal ok
+        if ok:
+            return
+        if idx == n:
+            by_s = sorted(cur)
+            if (by_s[-1][0] - by_s[0][0]) != n - 1:
+                return
+            fretted = [f for _, f in by_s if f > 0]
+            has_open = any(f == 0 for _, f in by_s)
+            if not fretted:
+                ok = True
+                return
+            min_f, max_f = min(fretted), max(fretted)
+            span = max_f - min_f
+            if span > max_span or (min_f <= 2 and span >= 4) or (has_open and max_f >= 5):
+                return
+            ok = True
+            return
+        for s, f in opts[idx]:
+            if s not in used_s:
+                used_s.add(s)
+                cur.append((s, f))
+                dfs(idx + 1, used_s, cur)
+                cur.pop()
+                used_s.remove(s)
+
+    dfs(0, set(), [])
+    return ok
+
+
+def _identify_core_triad_pcs(
+    pitched_notes: Sequence[NoteRecord],
+    chroma_unit: np.ndarray,
+) -> set[int]:
+    """Identify the core harmonic triad/shell pitch classes `{root, 3rd, 5th}` of `pitched_notes`."""
+    pcs = sorted({n.midi % 12 for n in pitched_notes})
+    lowest_pc = min(pitched_notes, key=lambda n: n.midi).midi % 12
+    best_key: tuple[int, int, float, int] | None = None
+    best_core: set[int] = set()
+    for r in pcs:
+        has_maj3 = ((r + 4) % 12) in pcs
+        has_min3 = ((r + 3) % 12) in pcs
+        third_pc: int | None = None
+        if has_maj3 and has_min3:
+            third_pc = (
+                (r + 4) % 12
+                if float(chroma_unit[(r + 4) % 12]) >= float(chroma_unit[(r + 3) % 12])
+                else (r + 3) % 12
+            )
+        elif has_maj3:
+            third_pc = (r + 4) % 12
+        elif has_min3:
+            third_pc = (r + 3) % 12
+        fifth_pc = (r + 7) % 12 if ((r + 7) % 12) in pcs else None
+        core = {r}
+        if third_pc is not None:
+            core.add(third_pc)
+        if fifth_pc is not None:
+            core.add(fifth_pc)
+        cqt_score = 1.35 * float(chroma_unit[r])
+        if third_pc is not None:
+            cqt_score += float(chroma_unit[third_pc])
+        if fifth_pc is not None:
+            cqt_score += float(chroma_unit[fifth_pc])
+        if r == lowest_pc:
+            cqt_score += 0.25
+        key = (
+            len(core),
+            1 if (len(core) <= 2 and r == lowest_pc) else 0,
+            round(cqt_score, 4),
+            1 if r == lowest_pc else 0,
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best_core = core
+    return best_core
 
 
 def _compute_beat_windows(
@@ -1134,6 +1374,237 @@ def propose_refinements(
                     )
                 )
 
+    # --- Pass B2: Fast-Strum Keyboard-Bleed Chord De-Cluttering ---
+    # Simplifies rapid (>= 150 BPM 8th-note) 4-5 note non-barre chord clusters when non-root
+    # extension tones come from keyboard/sibling bleed or phantom low-CQT clusters, preserving
+    # clean 3-note contiguous guitar triads/shells.
+    if cfg.enable_chord_declutter and not is_bass_track and bar_features is not None:
+        kbd_track_idxs = [t.track_index for t in doc.list_tracks() if t.is_keyboard]
+        kbd_pcs_by_bar: dict[int, set[int]] = defaultdict(set)
+        for kt_idx in kbd_track_idxs:
+            for kn in doc.get_track_notes(kt_idx):
+                if not kn.muted:
+                    kbd_pcs_by_bar[kn.bar_index].add(kn.midi % 12)
+
+        is_halftime_grid = bool(doc.detect_halftime_tempo_octave_error())
+        tempo_mult = 2.0 if is_halftime_grid else 1.0
+        tempo_events = doc.get_tempo_automations()
+        eff_bpm_by_bar: dict[int, float] = {}
+        if tempo_events:
+            cur_bpm = tempo_events[0].bpm
+            t_map = {te.bar_index: te.bpm for te in tempo_events}
+            for mb in master_bars:
+                if mb.bar_index in t_map:
+                    cur_bpm = t_map[mb.bar_index]
+                eff_bpm_by_bar[mb.bar_index] = cur_bpm * tempo_mult
+        else:
+            for mb in master_bars:
+                w_mb = win_by_bar.get(mb.bar_index)
+                if w_mb is not None and (w_mb.end_sec - w_mb.start_sec) > 0.05:
+                    eff_bpm_by_bar[mb.bar_index] = (
+                        (mb.quarter_length * tempo_mult) * 60.0 / (w_mb.end_sec - w_mb.start_sec)
+                    )
+                else:
+                    eff_bpm_by_bar[mb.bar_index] = 120.0 * tempo_mult
+
+        timed_by_bv: dict[tuple[int, int], list[tuple[BeatRecord, float, float]]] = defaultdict(list)
+        for bt_d, bs_d, be_d in timed_beats:
+            timed_by_bv[(bt_d.bar_index, bt_d.voice_slot)].append((bt_d, bs_d, be_d))
+
+        for (bar_idx_d, _), bv_list in sorted(timed_by_bv.items()):
+            if bar_idx_d in cfg.protected_ghost_bars:
+                continue
+            eff_bpm = eff_bpm_by_bar.get(bar_idx_d, 120.0)
+            if eff_bpm < cfg.declutter_min_bpm:
+                continue
+            feat_d = bar_features.get(bar_idx_d)
+            if feat_d is None or feat_d.rms_db < -28.0:
+                continue
+            kpcs_win = (
+                set(kbd_pcs_by_bar.get(bar_idx_d, set()))
+                | set(kbd_pcs_by_bar.get(bar_idx_d - 1, set()))
+                | set(kbd_pcs_by_bar.get(bar_idx_d + 1, set()))
+            )
+            bleed_or_kbd = kpcs_win | set(feat_d.bleed_pcs)
+            if not bleed_or_kbd:
+                continue
+
+            bar_bp_d = audio_by_bar.get(bar_idx_d, [])
+            sib_gpcs_d = other_guitar_pcs_by_bar.get(bar_idx_d, set())
+            g_unit_bar = np.asarray(feat_d.chroma_unit, dtype=np.float64)
+            bar_declutter_map: dict[
+                tuple[int, ...], tuple[int, float, float, float, bool, int]
+            ] = {}
+
+            for bt_d, bs_d, be_d in bv_list:
+                eff_q = bt_d.duration_quarters * tempo_mult
+                if (
+                    eff_q > cfg.declutter_max_eff_quarters
+                    or (be_d - bs_d) > cfg.declutter_max_beat_sec
+                    or not bt_d.notes
+                ):
+                    continue
+                if any(n.occurrence_key in mutated_occurrences for n in bt_d.notes):
+                    continue
+                pitched_d = sorted(
+                    (n for n in bt_d.notes if not n.muted), key=lambda x: x.midi
+                )
+                if len(pitched_d) < 4 or len(pitched_d) > 5:
+                    continue
+                m_tup = tuple(n.midi for n in pitched_d)
+                if m_tup in bar_declutter_map:
+                    continue
+                if _has_fast_idiomatic_4plus_voicing(
+                    m_tup, track.tuning, track.capo, max_fret=cfg.max_fret
+                ):
+                    continue
+
+                lc = _local_window_chroma_unit(
+                    audio_mono, sample_rate, bs_d, be_d, g_unit_bar
+                )
+                core_pcs = _identify_core_triad_pcs(pitched_d, lc)
+                max_core_cqt = max((float(lc[pc]) for pc in core_pcs), default=0.0)
+                if max_core_cqt < 0.35:
+                    continue
+
+                bass_occ = pitched_d[0].occurrence_key
+                ext_cands = [
+                    n
+                    for n in pitched_d
+                    if n.occurrence_key != bass_occ
+                    and (n.midi % 12) not in core_pcs
+                    and not (
+                        n.tie_origin
+                        or n.tie_destination
+                        or n.has_bend
+                        or n.hopo_origin
+                        or n.hopo_destination
+                        or (n.slide_flags is not None and n.slide_flags != 0)
+                    )
+                ]
+                if not ext_cands:
+                    continue
+                ext_cands.sort(key=lambda n: (float(lc[n.midi % 12]), -n.midi))
+
+                for cand in ext_cands:
+                    ext_pc = cand.midi % 12
+                    ext_cqt = float(lc[ext_pc])
+                    if (
+                        ext_cqt > cfg.declutter_max_ext_cqt
+                        or ext_cqt > cfg.declutter_max_ext_ratio * max_core_cqt
+                    ):
+                        continue
+                    bp_exact = max(
+                        (
+                            an.confidence
+                            for an in bar_bp_d
+                            if an.midi == cand.midi
+                            and min(an.end_sec, be_d + 0.08) - max(an.start_sec, bs_d - 0.08)
+                            >= 0.02
+                        ),
+                        default=0.0,
+                    )
+                    bp_bar_exact = max(
+                        (an.confidence for an in bar_bp_d if an.midi == cand.midi),
+                        default=0.0,
+                    )
+                    bp_pc = max(
+                        (an.confidence for an in bar_bp_d if an.midi % 12 == ext_pc),
+                        default=0.0,
+                    )
+                    kept_d = [
+                        n for n in pitched_d if n.occurrence_key != cand.occurrence_key
+                    ]
+                    min_dist = min(abs(cand.midi - k.midi) for k in kept_d)
+                    in_bleed = (ext_pc in bleed_or_kbd) or (ext_pc in sib_gpcs_d)
+                    is_phantom = bp_bar_exact < 0.35 and bp_pc < 0.42 and ext_cqt <= 0.30
+                    is_close_bleed_cluster = min_dist <= 2 and (in_bleed or bp_exact < 0.55)
+                    if not (
+                        (in_bleed and bp_exact < 0.50)
+                        or is_phantom
+                        or is_close_bleed_cluster
+                    ):
+                        continue
+                    if len(kept_d) >= 3 and _has_clean_contiguous_voicing(
+                        [k.midi for k in kept_d],
+                        track.tuning,
+                        track.capo,
+                        max_span=3,
+                        max_fret=cfg.max_fret,
+                    ):
+                        bar_declutter_map[m_tup] = (
+                            cand.midi,
+                            ext_cqt,
+                            max_core_cqt,
+                            bp_exact,
+                            in_bleed,
+                            min_dist,
+                        )
+                        break
+
+            if bar_declutter_map:
+                for bt_d, bs_d, _ in bv_list:
+                    if not bt_d.notes or any(
+                        n.occurrence_key in mutated_occurrences for n in bt_d.notes
+                    ):
+                        continue
+                    pitched_d = sorted(
+                        (n for n in bt_d.notes if not n.muted), key=lambda x: x.midi
+                    )
+                    m_tup = tuple(n.midi for n in pitched_d)
+                    if m_tup not in bar_declutter_map:
+                        continue
+                    drop_m, ext_cqt, max_core_cqt, bp_exact, in_bleed, min_dist = (
+                        bar_declutter_map[m_tup]
+                    )
+                    cand_n = next(
+                        (
+                            n
+                            for n in pitched_d
+                            if n.midi == drop_m
+                            and not (
+                                n.tie_origin
+                                or n.tie_destination
+                                or n.has_bend
+                                or n.hopo_origin
+                                or n.hopo_destination
+                                or (n.slide_flags is not None and n.slide_flags != 0)
+                            )
+                        ),
+                        None,
+                    )
+                    if cand_n is None:
+                        continue
+                    kept_d = [
+                        n for n in pitched_d if n.occurrence_key != cand_n.occurrence_key
+                    ]
+                    before_lbl = "+".join(midi_to_note_name(n.midi) for n in pitched_d)
+                    after_lbl = "+".join(midi_to_note_name(n.midi) for n in kept_d)
+                    bleed_tag = "kbd/sibling bleed" if in_bleed else "phantom extension"
+                    cluster_tag = f", {min_dist}-st cluster" if min_dist <= 2 else ""
+                    conf_val = round(min(0.95, max(0.65, 1.0 - ext_cqt)), 3)
+                    result.note_deletions.append(cand_n.occurrence_key)
+                    mutated_occurrences.add(cand_n.occurrence_key)
+                    result.changes.append(
+                        RefineChange(
+                            kind="chord_declutter",
+                            bar_index=bar_idx_d,
+                            timestamp_sec=round(bs_d, 3),
+                            before=(
+                                f"{before_lbl} (dropped {midi_to_note_name(cand_n.midi)} "
+                                f"s{cand_n.string_idx}:f{cand_n.fret})"
+                            ),
+                            after=after_lbl,
+                            confidence=conf_val,
+                            evidence=(
+                                f"fast strum @{eff_bpm:.0f} BPM ({bleed_tag}{cluster_tag}): "
+                                f"ext {midi_to_note_name(cand_n.midi)} CQT {ext_cqt:.2f} vs core {max_core_cqt:.2f}, "
+                                f"BP={bp_exact:.2f}"
+                            ),
+                            occurrence_key=cand_n.occurrence_key,
+                        )
+                    )
+
     # --- Pass D: Missing-Bar Fill Insertion ---
     if cfg.enable_bar_fills:
         for win in bar_windows:
@@ -1242,11 +1713,23 @@ def propose_refinements(
 def apply_refinements(doc: GPDocument, result: RefineResult) -> dict[str, int]:
     """Apply all proposed refinements in `result` to `doc` in-place via CoW XML updates."""
     tid = result.target_track
+    pitch_cnt = doc.apply_note_pitch_updates(result.pitch_updates, track_idx=tid)
+    bend_cnt = doc.apply_bend_insertions(result.bend_insertions, track_idx=tid)
+    total_deleted = doc.apply_note_deletions(result.note_deletions, track_idx=tid)
+    declutter_keys = {
+        ch.occurrence_key
+        for ch in result.changes
+        if ch.kind == "chord_declutter" and ch.occurrence_key is not None
+    }
+    declutter_cnt = min(total_deleted, len(declutter_keys))
+    ghost_cnt = max(0, total_deleted - declutter_cnt)
+    fill_cnt = doc.apply_bar_fills(result.bar_fills, track_idx=tid)
     applied = {
-        "pitch_correction": doc.apply_note_pitch_updates(result.pitch_updates, track_idx=tid),
-        "bend_insertion": doc.apply_bend_insertions(result.bend_insertions, track_idx=tid),
-        "ghost_note_deletion": doc.apply_note_deletions(result.note_deletions, track_idx=tid),
-        "missing_bar_fill": doc.apply_bar_fills(result.bar_fills, track_idx=tid),
+        "pitch_correction": pitch_cnt,
+        "bend_insertion": bend_cnt,
+        "ghost_note_deletion": ghost_cnt,
+        "chord_declutter": declutter_cnt,
+        "missing_bar_fill": fill_cnt,
     }
     result.applied = True
     return applied
@@ -1302,7 +1785,12 @@ def refine_track_against_audio(
     bar_features = compute_bar_audio_features(guitar_wav, windows, cache_dir=cache_root)
     audio_mono: np.ndarray | None = None
     sr: int | None = None
-    if cfg.enable_bend_insertion or cfg.enable_ghost_deletion or cfg.enable_bar_fills:
+    if (
+        cfg.enable_bend_insertion
+        or cfg.enable_ghost_deletion
+        or cfg.enable_bar_fills
+        or cfg.enable_chord_declutter
+    ):
         audio_mono, sr = load_mono_audio_cached(guitar_wav, sr=22050)
 
     if sync_map_path is not None:

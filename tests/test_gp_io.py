@@ -1851,7 +1851,7 @@ class TestMoisesStemPrepAndMerge:
         #      => Piano inactive (0% keys coverage), MUST NOT move!
         doc = GPDocument.load(WORKSPACE_GP)
         src_piano = GPDocument.load(WORKSPACE_GP)
-        key_idx = _append_new_track_slot(doc, src_piano, 1, track_name="Piano (Upper Staff)")
+        key_idx = _append_new_track_slot(doc, src_piano, 1, track_name="Aux Track")
         _exact_transplant_track(doc, key_idx, src_piano, 1)
         key_tid = doc._track_order[key_idx]
         key_tr_el = doc._tracks_by_id[key_tid]
@@ -6000,6 +6000,269 @@ class TestMoisesStemPrepAndMerge:
         ]
         resolved_trooper = _resolve_part_track_indices(mock_tracks)
         assert resolved_trooper == {"lead": 1, "rhythm": 2, "bass": 5}
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_fast_strum_keyboard_bleed_chord_decluttering(self) -> None:
+        from lxml import etree
+        from ai_tab_refiner.ears import BarWindow
+        from ai_tab_refiner.fretboard import analyze_track_ergonomics, optimize_track
+        from ai_tab_refiner.merge import (
+            _append_new_track_slot,
+            _exact_transplant_track,
+            _replace_bar_with_empty_rest,
+        )
+
+        doc = GPDocument.load(WORKSPACE_GP)
+        src_piano = GPDocument.load(WORKSPACE_GP)
+        key_idx = _append_new_track_slot(doc, src_piano, 1, track_name="Aux Track")
+        _exact_transplant_track(doc, key_idx, src_piano, 1)
+
+        # Set global tempo to 176 BPM so 0.5-quarter 8th-note strums are rapid (0.170s)
+        for auto_el in doc.root.findall(".//MasterTrack/Automations/Automation"):
+            if (auto_el.findtext("Type") or "").strip() == "Tempo":
+                val_el = auto_el.find("Value")
+                if val_el is not None:
+                    val_el.text = "176 2"
+        doc.invalidate_cache()
+
+        for b in range(6):
+            _replace_bar_with_empty_rest(doc, 0, b, 4.0)
+            _replace_bar_with_empty_rest(doc, 1, b, 4.0)
+            _replace_bar_with_empty_rest(doc, key_idx, b, 4.0)
+
+        # Populate Piano (key_idx) on bars 0..5 with C/E/G + F/G/A/B/D extensions, then mark as acousticPiano
+        piano_fills = [
+            BarFill(0, 0, (BarFillBeat(4.0, (BarFillNote(60, 3, 5), BarFillNote(64, 4, 5), BarFillNote(67, 5, 3))),)),
+            BarFill(1, 0, (BarFillBeat(4.0, (BarFillNote(53, 2, 3), BarFillNote(65, 4, 6), BarFillNote(67, 5, 3), BarFillNote(69, 5, 5))),)),
+            BarFill(2, 0, (BarFillBeat(4.0, (BarFillNote(51, 2, 1), BarFillNote(63, 4, 4), BarFillNote(65, 5, 1))),)),
+            BarFill(3, 0, (BarFillBeat(4.0, (BarFillNote(60, 3, 5), BarFillNote(59, 4, 0), BarFillNote(64, 5, 0))),)),
+            BarFill(4, 0, (BarFillBeat(4.0, (BarFillNote(57, 3, 2), BarFillNote(61, 4, 2), BarFillNote(64, 5, 0))),)),
+            BarFill(5, 0, (BarFillBeat(4.0, (BarFillNote(53, 2, 3), BarFillNote(60, 3, 5), BarFillNote(64, 4, 5))),)),
+        ]
+        doc.apply_bar_fills(piano_fills, track_idx=key_idx)
+        key_tr_el = doc._tracks_by_id[doc._track_order[key_idx]]
+        name_el = key_tr_el.find("Name")
+        if name_el is not None:
+            name_el.text = "Piano (Upper Staff)"
+        inst_el = key_tr_el.find(".//InstrumentSet/Type")
+        assert inst_el is not None
+        inst_el.text = "acousticPiano"
+        doc.invalidate_cache()
+
+        # Populate Rhythm Guitar (Track 1) across 6 test scenarios:
+        # Bar 0: Phantom F5 (77) 11th extension over C/E [E4=64, G4=67, C5=72, F5=77] on 0.5q strums + trailing 1.0q strum
+        c_add11 = (
+            BarFillNote(64, 2, 14),
+            BarFillNote(67, 3, 12),
+            BarFillNote(72, 4, 13),
+            BarFillNote(77, 5, 13),
+        )
+        # Bar 1: Close-voiced 2-st Fadd9 cluster [F3=53, A3=57, F4=65, G4=67] on a 0.5q stab
+        f_add9 = (
+            BarFillNote(53, 1, 8),
+            BarFillNote(57, 2, 7),
+            BarFillNote(65, 3, 10),
+            BarFillNote(67, 4, 8),
+        )
+        # Bar 2: Tied 2.5-beat Eb(add9) turnaround hold [Eb3=51, G3=55, Eb4=63, F4=65] -> MUST stay untouched!
+        eb_add9 = (
+            BarFillNote(51, 1, 6),
+            BarFillNote(55, 2, 5),
+            BarFillNote(63, 3, 8),
+            BarFillNote(65, 4, 6),
+        )
+        # Bar 3: Standard index-rooted Cmaj7 barre x-3-5-4-5-x [C3=48, G3=55, B3=59, E4=64] -> MUST stay untouched!
+        cmaj7_barre = (
+            BarFillNote(48, 1, 3),
+            BarFillNote(55, 2, 5),
+            BarFillNote(59, 3, 4),
+            BarFillNote(64, 4, 5),
+        )
+        # Bar 4: [E3=52, G3=55, C#4=61, A4=69] -> dropping G3 leaves {52, 61, 69} with NO contiguous span<=3 grip -> MUST block!
+        a7_wide = (
+            BarFillNote(52, 2, 2),
+            BarFillNote(55, 3, 0),
+            BarFillNote(61, 4, 2),
+            BarFillNote(69, 5, 5),
+        )
+        # Bar 5: [F3=53, C4=60, E4=64, B4=71] -> lowest bass note F3 protected even at low CQT; drops #11 B4 -> [F3, C4, E4]!
+        fmaj7_s11 = (
+            BarFillNote(53, 2, 3),
+            BarFillNote(60, 3, 5),
+            BarFillNote(64, 4, 5),
+            BarFillNote(71, 5, 7),
+        )
+
+        doc.apply_bar_fills(
+            [
+                BarFill(
+                    0,
+                    0,
+                    (
+                        BarFillBeat(0.5, c_add11),
+                        BarFillBeat(0.5, c_add11),
+                        BarFillBeat(2.0, ()),
+                        BarFillBeat(1.0, c_add11),
+                    ),
+                ),
+                BarFill(
+                    1,
+                    0,
+                    (
+                        BarFillBeat(1.5, (BarFillNote(53, 1, 8),)),
+                        BarFillBeat(0.5, f_add9),
+                        BarFillBeat(2.0, ()),
+                    ),
+                ),
+                BarFill(
+                    2,
+                    0,
+                    (
+                        BarFillBeat(1.5, (BarFillNote(51, 1, 6),)),
+                        BarFillBeat(0.5, eb_add9),
+                        BarFillBeat(2.0, eb_add9),
+                    ),
+                ),
+                BarFill(
+                    3,
+                    0,
+                    (
+                        BarFillBeat(0.5, cmaj7_barre),
+                        BarFillBeat(0.5, cmaj7_barre),
+                        BarFillBeat(3.0, ()),
+                    ),
+                ),
+                BarFill(
+                    4,
+                    0,
+                    (
+                        BarFillBeat(0.5, a7_wide),
+                        BarFillBeat(3.5, ()),
+                    ),
+                ),
+                BarFill(
+                    5,
+                    0,
+                    (
+                        BarFillBeat(0.5, fmaj7_s11),
+                        BarFillBeat(3.5, ()),
+                    ),
+                ),
+            ],
+            track_idx=1,
+        )
+
+        # Tie Bar 2 beat 1 (0.5q) -> beat 2 (2.0q) across all 4 chord notes
+        b2_beats = [b for b in doc.get_track_beats(1, include_rests=True) if b.bar_index == 2]
+        for n_orig, n_dest in zip(b2_beats[1].notes, b2_beats[2].notes):
+            etree.SubElement(doc._notes_by_id[n_orig.note_id], "Tie", origin="true", destination="false")
+            etree.SubElement(doc._notes_by_id[n_dest.note_id], "Tie", origin="false", destination="true")
+        doc._reindex()
+        assert doc.verify_tie_consistency(1) == []
+
+        bar_dur = 4.0 * (60.0 / 176.0)
+        wins = [
+            BarWindow(bar_index=i, start_sec=round(i * bar_dur, 4), end_sec=round((i + 1) * bar_dur, 4))
+            for i in range(doc.num_bars)
+        ]
+
+        def _mk_cqt(weights: dict[int, float]) -> tuple[float, ...]:
+            vec = np.array([weights.get(pc, 0.05) for pc in range(12)], dtype=np.float64)
+            vec /= np.linalg.norm(vec)
+            return tuple(float(x) for x in vec)
+
+        chroma_by_bar = {
+            0: _mk_cqt({0: 0.32, 4: 0.56, 7: 0.58, 5: 0.14}),  # C/E/G strong, F (5) weak 0.14
+            1: _mk_cqt({5: 0.72, 9: 0.38, 7: 0.18}),  # F/A strong, G (7) weak 0.18
+            2: _mk_cqt({3: 0.68, 7: 0.34, 5: 0.22}),  # Eb/G strong, F (5) weak 0.22 (but tied!)
+            3: _mk_cqt({0: 0.55, 7: 0.48, 4: 0.35, 11: 0.18}),  # Cmaj7 barre (B=0.18 protected!)
+            4: _mk_cqt({9: 0.74, 4: 0.44, 1: 0.22, 7: 0.12}),  # A7 wide (dropping G=7 leaves string skip!)
+            5: _mk_cqt({0: 0.60, 4: 0.58, 5: 0.22, 11: 0.18}),  # Fmaj7#11 (bass F3 kept, B4=11 dropped!)
+        }
+        feats = {
+            i: BarAudioFeatures(
+                bar_index=i,
+                chroma_unit=chroma_by_bar.get(i, (1.0,) + (0.0,) * 11),
+                rms_db=(-5.0 if i < 6 else -55.0),
+            )
+            for i in range(doc.num_bars)
+        }
+        bp_notes = [
+            TranscribedNote(0.05, 0.40, 64, 0.70, False),
+            TranscribedNote(0.05, 0.40, 67, 0.72, False),
+            TranscribedNote(0.05, 0.40, 72, 0.62, False),
+            TranscribedNote(bar_dur + 0.05, bar_dur + 0.50, 53, 0.70, False),
+            TranscribedNote(bar_dur + 0.50, bar_dur + 0.68, 57, 0.58, False),
+            TranscribedNote(bar_dur + 0.50, bar_dur + 0.68, 67, 0.40, False),
+            TranscribedNote(5 * bar_dur + 0.02, 5 * bar_dur + 0.20, 53, 0.52, False),
+            TranscribedNote(5 * bar_dur + 0.02, 5 * bar_dur + 0.20, 60, 0.66, False),
+            TranscribedNote(5 * bar_dur + 0.02, 5 * bar_dur + 0.20, 64, 0.65, False),
+        ]
+
+        # Disabled toggle check
+        res_off = propose_refinements(
+            doc,
+            target_track=1,
+            audio_notes=bp_notes,
+            bar_windows=wins,
+            context_tracks=[1],
+            bar_features=feats,
+            config=RefineConfig(
+                enable_pitch_correction=False,
+                enable_ghost_deletion=False,
+                enable_chord_declutter=False,
+                enable_bend_insertion=False,
+                enable_bar_fills=False,
+            ),
+        )
+        assert res_off.changes == []
+
+        # Enabled pass check
+        res = propose_refinements(
+            doc,
+            target_track=1,
+            audio_notes=bp_notes,
+            bar_windows=wins,
+            context_tracks=[1],
+            bar_features=feats,
+            config=RefineConfig(
+                enable_pitch_correction=False,
+                enable_ghost_deletion=False,
+                enable_chord_declutter=True,
+                enable_bend_insertion=False,
+                enable_bar_fills=False,
+            ),
+        )
+        assert res.change_counts == {"chord_declutter": 5}
+        applied = apply_refinements(doc, res)
+        assert applied["chord_declutter"] == 5
+        assert applied["ghost_note_deletion"] == 0
+
+        # Bar 0: all 3 hits (0.5q, 0.5q, and trailing 1.0q) simplified [64,67,72,77] -> [64,67,72]
+        b0_chords = [sorted(n.midi for n in bt.notes) for bt in doc.get_track_beats(1) if bt.bar_index == 0]
+        assert b0_chords == [[64, 67, 72], [64, 67, 72], [64, 67, 72]]
+        # Bar 1: fast 2-st cluster stab simplified [53,57,65,67] -> [53,57,65]
+        b1_chords = [sorted(n.midi for n in bt.notes) for bt in doc.get_track_beats(1) if bt.bar_index == 1]
+        assert b1_chords == [[53], [53, 57, 65]]
+        # Bar 2: tied 2.5-beat Eb(add9) hold untouched
+        b2_chords = [sorted(n.midi for n in bt.notes) for bt in doc.get_track_beats(1) if bt.bar_index == 2]
+        assert b2_chords == [[51], [51, 55, 63, 65], [51, 55, 63, 65]]
+        # Bar 3: standard index-rooted Cmaj7 barre untouched
+        b3_chords = [sorted(n.midi for n in bt.notes) for bt in doc.get_track_beats(1) if bt.bar_index == 3]
+        assert b3_chords == [[48, 55, 59, 64], [48, 55, 59, 64]]
+        # Bar 4: string-skip guard kept [52,55,61,69] untouched
+        b4_chords = [sorted(n.midi for n in bt.notes) for bt in doc.get_track_beats(1) if bt.bar_index == 4]
+        assert b4_chords == [[52, 55, 61, 69]]
+        # Bar 5: bass root F3 (53) protected; #11 B4 (71) dropped -> [53, 60, 64]
+        b5_chords = [sorted(n.midi for n in bt.notes) for bt in doc.get_track_beats(1) if bt.bar_index == 5]
+        assert b5_chords == [[53, 60, 64]]
+
+        assert doc.verify_tie_consistency(1) == []
+        assert doc.verify_tuning_midi_invariance(1) == []
+        optimize_tracks(doc, [1], apply=True)
+        ergo = analyze_track_ergonomics(doc, 1)
+        assert ergo.hard_defect_count == 0
+
 
 
 
