@@ -24,7 +24,7 @@ ears = [
     "basic-pitch[onnx]>=0.4.0",
     "onnxruntime>=1.18.0",
     "setuptools<81",
-    "yt-dlp",
+    "yt-dlp[default]",
     "imageio-ffmpeg",
     "deno",
 ]
@@ -38,3 +38,8 @@ packages = ["src/ai_tab_refiner"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+filterwarnings = [
+    "ignore:'aifc' is deprecated:DeprecationWarning:audioread.*",
+    "ignore:'audioop' is deprecated:DeprecationWarning:audioread.*",
+    "ignore:'sunau' is deprecated:DeprecationWarning:audioread.*",
+]

@@ -22,7 +22,8 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+import re
+from typing import Any, Iterable, Mapping, Sequence
 import zipfile
 
 from lxml import etree
@@ -47,6 +48,266 @@ def midi_to_note_name(midi: int) -> str:
     """Convert a MIDI pitch number (e.g. 40) to scientific pitch notation (E2)."""
     octave = (midi // 12) - 1
     return f"{_NOTE_NAMES[midi % 12]}{octave}"
+
+
+KNOWN_TUNING_LABELS: dict[tuple[int, ...], str] = {
+    (40, 45, 50, 55, 59, 64): "Standard",
+    (38, 45, 50, 55, 59, 64): "Drop D",
+    (38, 45, 50, 55, 59, 62): "Double Drop D",
+    (38, 45, 50, 55, 57, 62): "DADGAD",
+    (38, 43, 50, 55, 59, 62): "Open G",
+    (38, 45, 50, 54, 57, 62): "Open D",
+    (40, 47, 52, 56, 59, 64): "Open E",
+    (39, 44, 49, 54, 58, 63): "Eb Standard",
+    (38, 43, 48, 53, 57, 62): "D Standard",
+    (37, 44, 49, 54, 58, 63): "Drop Db",
+    (36, 43, 48, 53, 57, 62): "Drop C",
+    (28, 33, 38, 43): "Standard",
+    (26, 33, 38, 43): "Drop D",
+    (27, 32, 37, 42): "Eb Standard",
+    (26, 31, 36, 41): "D Standard",
+}
+
+_PRESET_TUNINGS_6: dict[str, tuple[list[int], str]] = {
+    "standard": ([40, 45, 50, 55, 59, 64], "Standard"),
+    "estandard": ([40, 45, 50, 55, 59, 64], "Standard"),
+    "eadgbe": ([40, 45, 50, 55, 59, 64], "Standard"),
+    "dropd": ([38, 45, 50, 55, 59, 64], "Drop D"),
+    "dadgbe": ([38, 45, 50, 55, 59, 64], "Drop D"),
+    "doubledropd": ([38, 45, 50, 55, 59, 62], "Double Drop D"),
+    "dadgbd": ([38, 45, 50, 55, 59, 62], "Double Drop D"),
+    "dadgad": ([38, 45, 50, 55, 57, 62], "DADGAD"),
+    "openg": ([38, 43, 50, 55, 59, 62], "Open G"),
+    "dgdgbd": ([38, 43, 50, 55, 59, 62], "Open G"),
+    "opend": ([38, 45, 50, 54, 57, 62], "Open D"),
+    "dadf#ad": ([38, 45, 50, 54, 57, 62], "Open D"),
+    "opene": ([40, 47, 52, 56, 59, 64], "Open E"),
+    "ebeg#be": ([40, 47, 52, 56, 59, 64], "Open E"),
+    "eb": ([39, 44, 49, 54, 58, 63], "Eb Standard"),
+    "ebstandard": ([39, 44, 49, 54, 58, 63], "Eb Standard"),
+    "halfstepdown": ([39, 44, 49, 54, 58, 63], "Eb Standard"),
+    "dstandard": ([38, 43, 48, 53, 57, 62], "D Standard"),
+    "fullstepdown": ([38, 43, 48, 53, 57, 62], "D Standard"),
+    "dgcfad": ([38, 43, 48, 53, 57, 62], "D Standard"),
+    "dropdb": ([37, 44, 49, 54, 58, 63], "Drop Db"),
+    "dropc#": ([37, 44, 49, 54, 58, 63], "Drop Db"),
+    "dropc": ([36, 43, 48, 53, 57, 62], "Drop C"),
+    "cgcfad": ([36, 43, 48, 53, 57, 62], "Drop C"),
+}
+
+_PRESET_TUNINGS_4: dict[str, tuple[list[int], str]] = {
+    "standard": ([28, 33, 38, 43], "Standard"),
+    "estandard": ([28, 33, 38, 43], "Standard"),
+    "eadg": ([28, 33, 38, 43], "Standard"),
+    "dropd": ([26, 33, 38, 43], "Drop D"),
+    "dadg": ([26, 33, 38, 43], "Drop D"),
+    "eb": ([27, 32, 37, 42], "Eb Standard"),
+    "ebstandard": ([27, 32, 37, 42], "Eb Standard"),
+    "halfstepdown": ([27, 32, 37, 42], "Eb Standard"),
+    "dstandard": ([26, 31, 36, 41], "D Standard"),
+    "fullstepdown": ([26, 31, 36, 41], "D Standard"),
+    "dgcf": ([26, 31, 36, 41], "D Standard"),
+}
+
+_PITCH_CLASS_BY_NAME: dict[str, int] = {
+    "C": 0,
+    "B#": 0,
+    "C#": 1,
+    "DB": 1,
+    "D": 2,
+    "D#": 3,
+    "EB": 3,
+    "E": 4,
+    "FB": 4,
+    "F": 5,
+    "E#": 5,
+    "F#": 6,
+    "GB": 6,
+    "G": 7,
+    "G#": 8,
+    "AB": 8,
+    "A": 9,
+    "A#": 10,
+    "BB": 10,
+    "B": 11,
+    "CB": 11,
+}
+
+
+def tuning_label_for_pitches(tuning: Sequence[int]) -> str:
+    """Return a human-readable GP8 tuning label (e.g. `'Double Drop D'`) for `tuning`."""
+    t_tup = tuple(int(x) for x in tuning)
+    if t_tup in KNOWN_TUNING_LABELS:
+        return KNOWN_TUNING_LABELS[t_tup]
+    if not t_tup or all(x == 0 for x in t_tup):
+        return ""
+    return " ".join(_NOTE_NAMES[x % 12] for x in t_tup)
+
+
+def parse_tuning_spec(
+    spec: str,
+    *,
+    num_strings: int = 6,
+    default_tuning: Sequence[int] | None = None,
+) -> tuple[list[int], int | None, str]:
+    """Parse a tuning/capo specification string into `(pitches, capo_or_none, label)`.
+
+    Examples:
+    - `'double-drop-d+capo2'` / `'double-drop-d:2'` / `'DADGBD+capo2'`
+    - `'38,45,50,55,59,62:2'` / `'D2 A2 D3 G3 B3 D4+c2'`
+    - `'eb'` / `'drop-d'` / `'capo2'` (keeps `default_tuning` and sets `capo=2`)
+    """
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Empty tuning specification")
+
+    capo_val: int | None = None
+    m_capo = re.search(r"(?:[+:,;\s]+capo\s*=?\s*(\d+)|[+]\s*c(\d+)|:\s*(\d+))\s*$", raw, re.I)
+    if m_capo:
+        capo_str = m_capo.group(1) or m_capo.group(2) or m_capo.group(3)
+        capo_val = int(capo_str)
+        raw = raw[: m_capo.start()].strip()
+    elif re.fullmatch(r"capo\s*=?\s*(\d+)", raw, re.I):
+        capo_val = int(re.findall(r"\d+", raw)[0])
+        raw = ""
+
+    if not raw:
+        base = list(default_tuning) if default_tuning else ([28, 33, 38, 43] if num_strings == 4 else [40, 45, 50, 55, 59, 64])
+        return base, capo_val, tuning_label_for_pitches(base)
+
+    key = re.sub(r"[\s_\-]+", "", raw.lower())
+    presets = _PRESET_TUNINGS_4 if num_strings == 4 else _PRESET_TUNINGS_6
+    if key in presets:
+        pitches, lbl = presets[key]
+        return list(pitches), capo_val, lbl
+
+    # Check space/comma-separated MIDI numbers (e.g. `38,45,50,55,59,62`)
+    toks = [t for t in re.split(r"[\s,]+", raw) if t]
+    if len(toks) >= 4 and all(re.fullmatch(r"\d{2,3}", t) for t in toks):
+        pitches = [int(t) for t in toks]
+        return pitches, capo_val, tuning_label_for_pitches(pitches)
+
+    # Check explicit scientific note names (e.g. `D2 A2 D3 G3 B3 D4`)
+    if len(toks) >= 4 and all(re.fullmatch(r"[A-Ga-g][#bB]?-?\d", t) for t in toks):
+        pitches = []
+        for t in toks:
+            m_n = re.fullmatch(r"([A-Ga-g][#bB]?)(-?\d)", t)
+            assert m_n is not None
+            pc = _PITCH_CLASS_BY_NAME[m_n.group(1).upper()]
+            oct_n = int(m_n.group(2))
+            pitches.append((oct_n + 1) * 12 + pc)
+        return pitches, capo_val, tuning_label_for_pitches(pitches)
+
+    # Check compact pitch-class letters without octave numbers (e.g. `DADGBD` or `D A D G B D`)
+    note_tokens = re.findall(r"[A-Ga-g][#b]?", raw)
+    if len(note_tokens) == num_strings and "".join(note_tokens).lower() == re.sub(r"[\s,]+", "", raw.lower()):
+        ref = list(default_tuning) if (default_tuning and len(default_tuning) == num_strings) else (
+            [28, 33, 38, 43] if num_strings == 4 else [40, 45, 50, 55, 59, 64]
+        )
+        pitches = []
+        for idx_s, nt in enumerate(note_tokens):
+            pc = _PITCH_CLASS_BY_NAME[nt.upper()]
+            ref_m = ref[idx_s]
+            best_m = min(range(ref_m - 6, ref_m + 7), key=lambda cand: (0 if cand % 12 == pc else 99, abs(cand - ref_m)))
+            pitches.append(best_m)
+        return pitches, capo_val, tuning_label_for_pitches(pitches)
+
+    raise ValueError(
+        f"Unrecognized tuning spec {spec!r}. Use a preset (e.g. 'double-drop-d+capo2', 'drop-d', 'dadgad', 'eb'), "
+        "scientific notes ('D2 A2 D3 G3 B3 D4:2'), or MIDI numbers ('38,45,50,55,59,62:2')."
+    )
+
+
+def resolve_track_tuning_overrides(
+    doc: GPDocument,
+    specs: Sequence[str],
+) -> dict[int, tuple[list[int], int, str]]:
+    """Resolve CLI/manifest `--track-tuning` specs against `doc`'s fretted tracks.
+
+    Format: `'<target>:<tuning>[+capo<N>|:<capo>]'` (or `'<tuning>[+capo<N>]'` for all guitars),
+    where `<target>` is a 0-based track index (`'0'`, `'1'`), role (`'lead'`, `'rhythm'`,
+    `'bass'`, `'guitar'`, `'all-guitars'`), or track-name substring.
+    """
+    tracks = [t for t in doc.list_tracks() if t.is_fretted]
+    if not tracks or not specs:
+        return {}
+
+    def _is_bass(t: TrackInfo) -> bool:
+        return "bass" in t.instrument_type.lower() or "bass" in t.name.lower() or (bool(t.tuning) and min(t.tuning) < 36)
+
+    guitars = [t for t in tracks if not _is_bass(t)]
+    basses = [t for t in tracks if _is_bass(t)]
+    resolved: dict[int, tuple[list[int], int, str]] = {}
+
+    for raw in specs:
+        s = raw.strip()
+        if not s:
+            continue
+        target_str = "all-guitars"
+        body = s
+        if ":" in s:
+            head, tail = s.split(":", 1)
+            head_clean = head.strip().lower()
+            # Distinguish `<target>:<spec>` from `<tuning>:<capo>` (where tail is pure integer / `capo=...`)
+            is_tuning_capo_only = bool(re.fullmatch(r"(?:capo\s*=?\s*)?\d+", tail.strip(), re.I)) and not head_clean.isdigit()
+            if not is_tuning_capo_only:
+                target_str = head.strip()
+                body = tail.strip()
+
+        tl = target_str.lower()
+        matched_tracks: list[TrackInfo] = []
+        if tl.isdigit():
+            idx = int(tl)
+            tr = doc.get_track(idx)
+            if not tr.is_fretted:
+                raise ValueError(f"Track {idx} ({tr.name!r}) is not a fretted instrument.")
+            matched_tracks = [tr]
+        elif tl in {"all-guitars", "guitars", "guitar", "gtr"}:
+            matched_tracks = list(guitars)
+        elif tl in {"all", "all-fretted"}:
+            matched_tracks = list(tracks)
+        elif tl == "bass":
+            matched_tracks = list(basses[:1])
+        elif tl in {"lead", "solo"}:
+            lead_hits = [t for t in guitars if ("lead" in t.name.lower() or "solo" in t.name.lower()) and "rhythm" not in t.name.lower()]
+            matched_tracks = [lead_hits[0]] if lead_hits else ([guitars[0]] if guitars else [])
+        elif tl in {"rhythm", "rhy", "acoustic"}:
+            rhy_hits = [
+                t for t in guitars
+                if ("rhythm" in t.name.lower() or "rhy" in t.name.lower() or "acoustic" in t.name.lower()) and "lead" not in t.name.lower()
+            ]
+            if rhy_hits:
+                matched_tracks = [rhy_hits[0]]
+            elif len(guitars) >= 2:
+                matched_tracks = [guitars[1]]
+            elif len(guitars) == 1:
+                matched_tracks = [guitars[0]]
+        else:
+            sub_hits = [t for t in tracks if tl in t.name.lower()]
+            if not sub_hits:
+                raise ValueError(f"No fretted track matched tuning target {target_str!r} in {[t.name for t in tracks]}.")
+            matched_tracks = sub_hits
+
+        if not matched_tracks:
+            raise ValueError(f"No fretted track available for tuning override {raw!r}.")
+
+        for tr in matched_tracks:
+            pitches, capo_opt, lbl = parse_tuning_spec(
+                body,
+                num_strings=len(tr.tuning) or 6,
+                default_tuning=tr.tuning,
+            )
+            if len(pitches) != len(tr.tuning):
+                raise ValueError(
+                    f"Tuning {pitches} ({len(pitches)} strings) does not match Track {tr.track_index} "
+                    f"({tr.name!r}, {len(tr.tuning)} strings)."
+                )
+            eff_capo = tr.capo if capo_opt is None else capo_opt
+            if eff_capo < 0 or eff_capo > 14:
+                raise ValueError(f"Capo fret {eff_capo} out of valid range 0..14.")
+            resolved[tr.track_index] = (pitches, eff_capo, lbl)
+
+    return resolved
 
 
 def format_tuning(tuning: Sequence[int]) -> str:
@@ -305,6 +566,16 @@ class GPDocument:
         self.root = root
         self._reindex()
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> GPDocument:
+        """Clone `root` once and reindex so all element lookup maps stay attached to the cloned tree."""
+        cloned = GPDocument(
+            source_path=self.source_path,
+            zip_entries=list(self._zip_entries),
+            root=deepcopy(self.root),
+        )
+        memo[id(self)] = cloned
+        return cloned
+
     @classmethod
     def load(cls, path: str | Path) -> GPDocument:
         """Unpack a `.gp` ZIP archive into memory and parse `Content/score.gpif`."""
@@ -349,12 +620,42 @@ class GPDocument:
         self._rhythms_by_id: dict[int, etree._Element] = {
             int(el.attrib["id"]): el for el in self.root.findall("Rhythms/Rhythm")
         }
+        self._master_bars_els: list[etree._Element] = self.root.findall("MasterBars/MasterBar")
 
         mt_tracks = self.root.findtext("MasterTrack/Tracks")
         if mt_tracks and mt_tracks.strip():
             self._track_order: list[int] = [int(tok) for tok in mt_tracks.split()]
         else:
             self._track_order = sorted(self._tracks_by_id.keys())
+
+        self._rhythm_q_cache: dict[int, float] = {}
+        self._beats_cache: dict[tuple, list[BeatRecord]] = {}
+        self._notes_cache: dict[tuple, list[NoteRecord]] = {}
+        self._id_hwm_cache: dict[str, tuple[int, int]] = {}
+        self._cache_rev: int = getattr(self, "_cache_rev", 0) + 1
+
+    def next_free_id(self, table_name: str, id_map: dict[int, etree._Element]) -> int:
+        """Return `max(id_map) + 1` in O(1) amortized time across sequential allocations."""
+        prev = self._id_hwm_cache.get(table_name)
+        cur_len = len(id_map)
+        if prev is not None and prev[0] == cur_len:
+            return prev[1] + 1
+        mx = max(id_map.keys(), default=-1)
+        self._id_hwm_cache[table_name] = (cur_len, mx)
+        return mx + 1
+
+    def record_allocated_id(self, table_name: str, id_map: dict[int, etree._Element], allocated_id: int) -> None:
+        """Update O(1) high-water-mark tracker after inserting `allocated_id` into `id_map`."""
+        prev = self._id_hwm_cache.get(table_name)
+        mx = max(allocated_id, prev[1]) if prev is not None else max(id_map.keys(), default=allocated_id)
+        self._id_hwm_cache[table_name] = (len(id_map), mx)
+
+    def invalidate_cache(self) -> None:
+        """Invalidate cached per-track BeatRecord / NoteRecord views after in-place XML edits."""
+        self._rhythm_q_cache = {}
+        self._beats_cache = {}
+        self._notes_cache = {}
+        self._cache_rev = getattr(self, "_cache_rev", 0) + 1
 
     @property
     def companion_files(self) -> dict[str, bytes]:
@@ -401,6 +702,9 @@ class GPDocument:
     def _rhythm_quarters(self, rhythm_ref: int | None) -> float:
         if rhythm_ref is None or rhythm_ref not in self._rhythms_by_id:
             return 1.0
+        cached_q = self._rhythm_q_cache.get(rhythm_ref)
+        if cached_q is not None:
+            return cached_q
         r_el = self._rhythms_by_id[rhythm_ref]
         note_val = (r_el.findtext("NoteValue") or "Quarter").strip()
         base = _NOTE_VALUE_QUARTERS.get(note_val, 1.0)
@@ -419,6 +723,7 @@ class GPDocument:
             den = int(tup_el.attrib.get("den", "1"))
             if num > 0:
                 base *= den / num
+        self._rhythm_q_cache[rhythm_ref] = base
         return base
 
     def _parse_track_metadata(self, track_idx: int) -> TrackInfo:
@@ -502,6 +807,62 @@ class GPDocument:
     def get_track(self, track_idx: int) -> TrackInfo:
         """Return metadata for a specific 0-based track index."""
         return self._parse_track_metadata(track_idx)
+
+    def set_track_tuning_and_capo(
+        self,
+        track_idx: int,
+        tuning: Sequence[int],
+        capo: int = 0,
+        label: str | None = None,
+    ) -> None:
+        """Update `<Property name='Tuning'>` and `<Property name='CapoFret'>` on `track_idx`."""
+        if track_idx < 0 or track_idx >= len(self._track_order):
+            raise IndexError(f"Track index {track_idx} out of range")
+        tid = self._track_order[track_idx]
+        tr = self._tracks_by_id[tid]
+        pitches_list = [int(x) for x in tuning]
+        eff_label = label if label is not None else tuning_label_for_pitches(pitches_list)
+        display_label = "" if eff_label == "Standard" else eff_label
+
+        staves = tr.findall(".//Staves/Staff")
+        for staff in staves:
+            props = staff.find("Properties")
+            if props is None:
+                props = etree.SubElement(staff, "Properties")
+
+            capo_prop = props.find("Property[@name='CapoFret']")
+            if capo_prop is None:
+                capo_prop = etree.SubElement(props, "Property", name="CapoFret")
+            fret_el = capo_prop.find("Fret")
+            if fret_el is None:
+                fret_el = etree.SubElement(capo_prop, "Fret")
+            fret_el.text = str(int(capo))
+
+            tuning_prop = props.find("Property[@name='Tuning']")
+            if tuning_prop is None:
+                tuning_prop = etree.SubElement(props, "Property", name="Tuning")
+            p_el = tuning_prop.find("Pitches")
+            if p_el is None:
+                p_el = etree.SubElement(tuning_prop, "Pitches")
+            p_el.text = " ".join(str(x) for x in pitches_list)
+            inst_el = tuning_prop.find("Instrument")
+            if inst_el is None:
+                inst_el = etree.SubElement(tuning_prop, "Instrument")
+                inst_el.text = "Bass" if len(pitches_list) <= 5 and min(pitches_list) < 36 else "Guitar"
+            lbl_el = tuning_prop.find("Label")
+            if lbl_el is None:
+                lbl_el = etree.SubElement(tuning_prop, "Label")
+            lbl_el.text = display_label
+            vis_el = tuning_prop.find("LabelVisible")
+            if vis_el is None:
+                vis_el = etree.SubElement(tuning_prop, "LabelVisible")
+            vis_el.text = "true"
+
+            name_el = props.find("Name")
+            if name_el is not None:
+                name_el.text = eff_label or "Standard"
+
+        self.invalidate_cache()
 
     @staticmethod
     def _parse_note_element(
@@ -610,6 +971,108 @@ class GPDocument:
             dynamic=dynamic,
         )
 
+    def _track_cache_signature(
+        self,
+        track_idx: int,
+        mbs: list[etree._Element],
+    ) -> tuple:
+        bar_ids: list[int] = []
+        for mb in mbs:
+            btoks = (mb.findtext("Bars") or "").split()
+            bar_ids.append(int(btoks[track_idx]) if track_idx < len(btoks) else -1)
+        return (
+            self._cache_rev,
+            len(self._track_order),
+            len(self._bars_by_id),
+            len(self._voices_by_id),
+            len(self._beats_by_id),
+            len(self._notes_by_id),
+            tuple(bar_ids),
+        )
+
+    @staticmethod
+    def _parse_note_intrinsic(
+        note_el: etree._Element,
+    ) -> tuple[int, int, int, bool, bool, bool, float, int | None, bool, bool, bool, bool, str | None, int | None] | None:
+        props_el = note_el.find("Properties")
+        if props_el is None:
+            return None
+
+        string_idx: int | None = None
+        fret: int | None = None
+        midi: int | None = None
+        has_bend = False
+        bend_vals: list[float] = []
+        slide_flags: int | None = None
+        palm_muted = False
+        muted = False
+        hopo_origin = False
+        hopo_destination = False
+
+        for prop in props_el.findall("Property"):
+            pname = prop.attrib.get("name")
+            if pname == "String":
+                txt = prop.findtext("String")
+                if txt is not None:
+                    string_idx = int(txt.strip())
+            elif pname == "Fret":
+                txt = prop.findtext("Fret")
+                if txt is not None:
+                    fret = int(txt.strip())
+            elif pname == "Midi":
+                txt = prop.findtext("Number")
+                if txt is not None:
+                    midi = int(txt.strip())
+            elif pname == "Bended":
+                has_bend = prop.find("Enable") is not None
+            elif pname in {"BendDestinationValue", "BendMiddleValue"}:
+                txt = prop.findtext("Float")
+                if txt is not None:
+                    try:
+                        bend_vals.append(float(txt.strip()))
+                    except ValueError:
+                        pass
+            elif pname == "Slide":
+                txt = prop.findtext("Flags")
+                if txt is not None:
+                    slide_flags = int(txt.strip())
+            elif pname == "PalmMuted":
+                palm_muted = prop.find("Enable") is not None
+            elif pname == "Muted":
+                muted = prop.find("Enable") is not None
+            elif pname == "HopoOrigin":
+                hopo_origin = prop.find("Enable") is not None
+            elif pname == "HopoDestination":
+                hopo_destination = prop.find("Enable") is not None
+
+        if string_idx is None or fret is None or midi is None:
+            return None
+
+        bend_semitones = round(max(bend_vals) / 50.0, 2) if (has_bend and bend_vals) else 0.0
+        tie_el = note_el.find("Tie")
+        tie_origin = tie_el is not None and tie_el.attrib.get("origin") == "true"
+        tie_destination = tie_el is not None and tie_el.attrib.get("destination") == "true"
+        vib_el = note_el.find("Vibrato")
+        vibrato = vib_el.text.strip() if (vib_el is not None and vib_el.text) else None
+        acc_el = note_el.find("Accent")
+        accent = int(acc_el.text.strip()) if (acc_el is not None and acc_el.text) else None
+        return (
+            string_idx,
+            fret,
+            midi,
+            tie_origin,
+            tie_destination,
+            has_bend,
+            bend_semitones,
+            slide_flags,
+            palm_muted,
+            muted,
+            hopo_origin,
+            hopo_destination,
+            vibrato,
+            accent,
+        )
+
     def get_track_beats(
         self,
         track_idx: int,
@@ -620,8 +1083,16 @@ class GPDocument:
         if track_idx < 0 or track_idx >= len(self._track_order):
             raise IndexError(f"Track index {track_idx} out of range")
 
+        mbs = self.root.findall("MasterBars/MasterBar")
+        sig = self._track_cache_signature(track_idx, mbs)
+        cache_key = (track_idx, voice_slot, include_rests, sig)
+        cached_beats = self._beats_cache.get(cache_key)
+        if cached_beats is not None:
+            return list(cached_beats)
+
+        note_intrinsic_memo: dict[int, tuple | None] = {}
         beats_out: list[BeatRecord] = []
-        for mb_idx, mb in enumerate(self.root.findall("MasterBars/MasterBar")):
+        for mb_idx, mb in enumerate(mbs):
             bar_tokens = (mb.findtext("Bars") or "").split()
             if track_idx >= len(bar_tokens):
                 continue
@@ -656,18 +1127,58 @@ class GPDocument:
                         n_el = self._notes_by_id.get(nid)
                         if n_el is None:
                             continue
-                        rec = self._parse_note_element(
-                            n_el,
-                            occurrence_key=(mb_idx, v_slot, b_pos, n_pos),
-                            note_id=nid,
-                            beat_id=bid,
-                            bar_id=bar_id,
-                            voice_id=vid,
-                            rhythm_ref=rhythm_ref,
-                            dynamic=dynamic,
-                        )
-                        if rec is not None:
-                            note_records.append(rec)
+                        if nid in note_intrinsic_memo:
+                            intr = note_intrinsic_memo[nid]
+                        else:
+                            intr = self._parse_note_intrinsic(n_el)
+                            note_intrinsic_memo[nid] = intr
+                        if intr is not None:
+                            (
+                                string_idx,
+                                fret,
+                                midi,
+                                tie_origin,
+                                tie_destination,
+                                has_bend,
+                                bend_semitones,
+                                slide_flags,
+                                palm_muted,
+                                muted,
+                                hopo_origin,
+                                hopo_destination,
+                                vibrato,
+                                accent,
+                            ) = intr
+                            occ = (mb_idx, v_slot, b_pos, n_pos)
+                            note_records.append(
+                                NoteRecord(
+                                    occurrence_key=occ,
+                                    note_id=nid,
+                                    beat_id=bid,
+                                    bar_id=bar_id,
+                                    voice_id=vid,
+                                    bar_index=mb_idx,
+                                    voice_slot=v_slot,
+                                    beat_index_in_voice=b_pos,
+                                    note_index_in_beat=n_pos,
+                                    string_idx=string_idx,
+                                    fret=fret,
+                                    midi=midi,
+                                    tie_origin=tie_origin,
+                                    tie_destination=tie_destination,
+                                    has_bend=has_bend,
+                                    bend_semitones=bend_semitones,
+                                    slide_flags=slide_flags,
+                                    palm_muted=palm_muted,
+                                    muted=muted,
+                                    hopo_origin=hopo_origin,
+                                    hopo_destination=hopo_destination,
+                                    vibrato=vibrato,
+                                    accent=accent,
+                                    rhythm_ref=rhythm_ref,
+                                    dynamic=dynamic,
+                                )
+                            )
 
                     if not note_records and not include_rests:
                         continue
@@ -686,14 +1197,24 @@ class GPDocument:
                             notes=note_records,
                         )
                     )
-        return beats_out
+        self._beats_cache[cache_key] = beats_out
+        return list(beats_out)
 
     def get_track_notes(self, track_idx: int) -> list[NoteRecord]:
         """Extract all chronological NoteRecords for a track."""
+        if track_idx < 0 or track_idx >= len(self._track_order):
+            raise IndexError(f"Track index {track_idx} out of range")
+        mbs = self.root.findall("MasterBars/MasterBar")
+        sig = self._track_cache_signature(track_idx, mbs)
+        n_key = (track_idx, sig)
+        cached_notes = self._notes_cache.get(n_key)
+        if cached_notes is not None:
+            return list(cached_notes)
         notes: list[NoteRecord] = []
         for beat in self.get_track_beats(track_idx, include_rests=False):
             notes.extend(beat.notes)
-        return notes
+        self._notes_cache[n_key] = notes
+        return list(notes)
 
     def verify_tuning_midi_invariance(self, track_idx: int) -> list[str]:
         """Assert `tuning[string_idx] + fret + capo == midi` for every fretted note.
@@ -1015,6 +1536,7 @@ class GPDocument:
 
             beats_el.text = " ".join(str(x) for x in beat_id_list)
 
+        self.invalidate_cache()
         # Post-update invariants
         midi_violations = self.verify_tuning_midi_invariance(track_idx)
         if midi_violations:
@@ -1051,6 +1573,8 @@ class GPDocument:
             if (cur_s, cur_f) != (new_s, new_f):
                 self._set_note_string_fret(note_el, new_s, new_f)
                 changed += 1
+        if changed:
+            self.invalidate_cache()
         if track_idx is not None:
             tie_violations = self.verify_tie_consistency(track_idx)
             if tie_violations:
@@ -1200,6 +1724,7 @@ class GPDocument:
 
             beats_el.text = " ".join(str(x) for x in beat_id_list)
 
+        self.invalidate_cache()
         violations = self.verify_tuning_midi_invariance(track_idx)
         if violations:
             raise RuntimeError(f"Post-pitch-update tuning invariant failed: {violations[:3]}")
@@ -1263,6 +1788,7 @@ class GPDocument:
 
             beats_el.text = " ".join(str(x) for x in beat_id_list)
 
+        self.invalidate_cache()
         return count
 
     def apply_note_deletions(
@@ -1304,6 +1830,7 @@ class GPDocument:
 
             beats_el.text = " ".join(str(x) for x in beat_id_list)
 
+        self.invalidate_cache()
         return deleted
 
     def _get_or_create_rhythm(self, duration_quarters: float) -> int:
@@ -1441,6 +1968,7 @@ class GPDocument:
                 beats_el = etree.SubElement(v_el, "Beats")
             beats_el.text = " ".join(str(x) for x in new_beat_ids)
 
+        self.invalidate_cache()
         violations = self.verify_tuning_midi_invariance(track_idx)
         if violations:
             raise RuntimeError(f"Post-bar-fill tuning invariant failed: {violations[:3]}")
@@ -1482,26 +2010,53 @@ class GPDocument:
         offbeat_snares = 0
         onbeat_snares = 0
         snare_bars = 0
+        pure_offbeat_bars = 0
+        nonroll_offbeat_snares = 0
+        nonroll_backbeat_24_snares = 0
         for bl in by_bar.values():
             q = 0.0
             bar_has_snare = False
+            bar_off = 0
+            bar_24 = 0
+            bar_13 = 0
+            bar_snare_total = 0
             for bt in bl:
                 for n in bt.notes:
                     pitch = n.fret if n.midi == 0 else n.midi
                     if pitch in (38, 40):
                         bar_has_snare = True
+                        bar_snare_total += 1
                         mod = q % 1.0
                         if abs(mod - 0.5) <= 0.04:
                             offbeat_snares += 1
+                            bar_off += 1
                         elif mod <= 0.04 or mod >= 0.96:
                             onbeat_snares += 1
+                            if (round(q) % 4) in (1, 3):
+                                bar_24 += 1
+                            else:
+                                bar_13 += 1
                 q += bt.duration_quarters
             if bar_has_snare:
                 snare_bars += 1
+                if bar_off >= 2 and bar_24 == 0 and bar_13 == 0:
+                    pure_offbeat_bars += 1
+                # Exclude dense >=8-hit 16th-note snare build rolls and 4-quarter `[0,1,2,3]`
+                # half-time chorus stomps when comparing 8th-offbeat vs true 2-and-4 backbeats.
+                is_four_beat_stomp = bar_24 >= 2 and bar_13 >= 2 and bar_off == 0
+                if bar_snare_total < 8 and not is_four_beat_stomp:
+                    nonroll_offbeat_snares += bar_off
+                    nonroll_backbeat_24_snares += bar_24
 
         if snare_bars < 12 or offbeat_snares < 24:
             return False
-        return offbeat_snares >= max(1, onbeat_snares) * 1.6
+        if offbeat_snares >= max(1, onbeat_snares) * 1.6:
+            return True
+        return (
+            pure_offbeat_bars >= 12
+            and nonroll_offbeat_snares >= 24
+            and nonroll_offbeat_snares >= max(1, nonroll_backbeat_24_snares) * 1.6
+        )
 
     def unhalve_halftime_grid(self) -> tuple[int, int, list[tuple[float, float]]]:
         """Losslessly expand a half-time 4/4 score (`N` bars at `B` BPM -> `2N` bars at `2B` BPM).

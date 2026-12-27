@@ -30,7 +30,7 @@ _PART_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("lead", re.compile(r"\blead\b|\bsolo\b", re.I)),
     ("rhythm", re.compile(r"\brhythm\b|\brhy\b|\bacoustic\b", re.I)),
     ("bass", re.compile(r"\bbass\b", re.I)),
-    ("guitar", re.compile(r"\bguitar\b|\bgtr\b", re.I)),
+    ("guitar", re.compile(r"\bguitars?\b|\bgtrs?\b", re.I)),
     ("vocals", re.compile(r"\bvocal|\bvoice\b|\bvox\b", re.I)),
     ("keys", re.compile(r"\bpiano\b|\bkeys?\b|\bsynth\b|\borgan\b", re.I)),
     ("other", re.compile(r"\bother\b", re.I)),
@@ -38,7 +38,7 @@ _PART_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _MOISES_KHZ_PART_RE = re.compile(r"\b\d+\s*khz\s*-\s*([^-]+?)(?:\s*-|$)", re.I)
 _PREMIXED_DRUMS_RE = re.compile(
-    r"(?:\b(?:lead|solo|rhythm|rhy|acoustic|bass|guitar|gtr|keys|piano|synth|organ)\b"
+    r"(?:\b(?:lead|solo|rhythm|rhy|acoustic|bass|guitars?|gtrs?|keys|piano|synth|organ)\b"
     r"[\s_+-]*(?:\+|with|and)?[\s_+-]*drums?\b|\+\s*drums?\b)",
     re.I,
 )
@@ -65,21 +65,59 @@ class PrepStemsManifest:
     drums_wav: str | None
     drums_gain_db: float
     assets: list[PreparedStemAsset] = field(default_factory=list)
+    track_tunings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "input_dir": self.input_dir,
             "output_dir": self.output_dir,
             "drums_wav": self.drums_wav,
             "drums_gain_db": self.drums_gain_db,
             "assets": [asdict(a) for a in self.assets],
         }
+        if self.track_tunings:
+            payload["track_tunings"] = list(self.track_tunings)
+        return payload
 
     def save_json(self, path: str | Path) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
         return out
+
+
+def sync_manifest_track_tunings(
+    stems_dir: str | Path,
+    explicit_specs: list[str] | tuple[str, ...] | None = None,
+    *,
+    clear: bool = False,
+) -> list[str]:
+    """Load or persist per-song `track_tunings` overrides in `<stems_dir>/prepared/stems_manifest.json`."""
+    manifest_p = Path(stems_dir) / "prepared" / "stems_manifest.json"
+    data: dict = {}
+    if manifest_p.is_file():
+        try:
+            data = json.loads(manifest_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+
+    if clear:
+        if "track_tunings" in data and manifest_p.is_file():
+            data.pop("track_tunings", None)
+            manifest_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return []
+
+    cleaned_explicit = [s.strip() for s in (explicit_specs or []) if s and s.strip()]
+    if cleaned_explicit:
+        data["track_tunings"] = cleaned_explicit
+        manifest_p.parent.mkdir(parents=True, exist_ok=True)
+        manifest_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return cleaned_explicit
+
+    saved = data.get("track_tunings")
+    if isinstance(saved, list):
+        return [str(s).strip() for s in saved if str(s).strip()]
+    return []
 
 
 def get_ffmpeg_exe() -> str:
@@ -242,7 +280,7 @@ def discover_moises_stems(stems_dir: str | Path) -> tuple[dict[str, Path], Path 
         part = _classify_part_name(p.stem)
         if part == "drums":
             drums_file = p
-        elif part not in {"vocals", "other"}:
+        elif part not in {"vocals", "other", "keys"}:
             # Handle duplicate names safely
             key = part
             suffix = 2
@@ -299,11 +337,22 @@ def prep_moises_stems(
             detected_drums = Path(drums_path)
             already_mixed = False
 
+    existing_tunings: list[str] = []
+    manifest_file = out_dir / "stems_manifest.json"
+    if manifest_file.is_file():
+        try:
+            old_m = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(old_m.get("track_tunings"), list):
+                existing_tunings = [str(x).strip() for x in old_m["track_tunings"] if str(x).strip()]
+        except (OSError, json.JSONDecodeError):
+            pass
+
     manifest = PrepStemsManifest(
         input_dir=str(in_dir),
         output_dir=str(out_dir),
         drums_wav=str(detected_drums) if detected_drums is not None else None,
         drums_gain_db=drums_gain_db,
+        track_tunings=existing_tunings,
     )
 
     for part, src_path in sorted(part_files.items()):
@@ -351,3 +400,284 @@ def prep_moises_stems(
 
     manifest.save_json(out_dir / "stems_manifest.json")
     return manifest
+
+
+_DERIVED_GP_SUFFIXES = ("-moises-assembled", "-assembled", "-moises-local", "-optimized", "-refined")
+
+
+def is_derived_gp_stem(stem: str) -> bool:
+    """Return True if `stem` is an output/intermediate GP build rather than a raw Master/stem GP."""
+    sl = stem.lower()
+    return any(sl.endswith(sfx) for sfx in _DERIVED_GP_SUFFIXES)
+
+
+@dataclass
+class StemsCleanupReport:
+    """Summary of automatic workspace & Moises stem directory cleanup."""
+
+    removed_files: int = 0
+    reclaimed_bytes: int = 0
+    relocated_masters: list[str] = field(default_factory=list)
+    pruned_paths: list[str] = field(default_factory=list)
+
+    @property
+    def reclaimed_mb(self) -> float:
+        return self.reclaimed_bytes / (1024.0 * 1024.0)
+
+
+def relocate_workspace_master_gp(master_gp: str | Path) -> tuple[Path, bool]:
+    """If `master_gp` is a raw Master `.gp` sitting at `workspace/` root, move it to `workspace/masters/`."""
+    p = Path(master_gp)
+    if not p.exists() or not p.is_file() or p.suffix.lower() != ".gp" or is_derived_gp_stem(p.stem):
+        return p, False
+    parent = p.resolve().parent
+    if parent.name.lower() != "workspace":
+        return p, False
+    if not ((parent / "moises").is_dir() or (parent / "masters").is_dir()):
+        return p, False
+    masters_dir = parent / "masters"
+    masters_dir.mkdir(parents=True, exist_ok=True)
+    dest = masters_dir / p.name
+    if dest.resolve() == p.resolve():
+        return p, False
+    shutil.move(str(p), str(dest))
+    # Preserve relative path style when caller passed a relative path
+    if not p.is_absolute():
+        return p.parent / "masters" / p.name, True
+    return dest, True
+
+
+def _infer_needed_mix_parts_from_gps(stems_dir: Path) -> set[str]:
+    """Inspect uploaded stem `.gp` files in `stems_dir` to determine which `*+drums.wav` mixes are needed."""
+    gps = [
+        g
+        for g in stems_dir.glob("*.gp")
+        if g.is_file() and not is_derived_gp_stem(g.stem)
+    ]
+    needed: set[str] = set()
+    for g in gps:
+        sl = g.stem.lower()
+        if "lead" in sl or "solo" in sl:
+            needed.add("lead")
+        elif "rhythm" in sl or "rhy" in sl:
+            needed.add("rhythm")
+        elif "bass" in sl:
+            needed.add("bass")
+        elif "guitar" in sl or "gtr" in sl:
+            needed.add("guitar")
+        else:
+            # Unlabeled stem export: keep guitar mixes so CQT classification stays reproducible
+            needed.update(("lead", "rhythm", "guitar"))
+    return needed
+
+
+def cleanup_moises_stems_dir(
+    stems_dir: str | Path,
+    *,
+    stage: str = "post_assemble",
+    keep_mix_parts: set[str] | None = None,
+    master_stem: str | None = None,
+) -> StemsCleanupReport:
+    """Prune redundant audio/video/intermediate files from a Moises song directory.
+
+    Stages:
+    - `post_triage`: Once `prepared/solo_wavs/` and recommended YouTube `.mp4`s are built, deletes
+      raw 48 kHz WAVs (`Drums`, `Vocals`, `Other`, `Piano`, `Lead`, `Rhythm`, `Bass`), unused
+      `keys`/`vocals`/`other` mixes, and unkept `*+drums.wav` mixes while keeping `youtube/*.mp4`
+      and `*-moises-local.gp` intact for the upcoming stem upload.
+    - `post_assemble`: Also deletes finished `prepared/youtube/*.mp4` videos, intermediate
+      `*-moises-local.gp` previews, and any `*+drums.wav` mixes without a corresponding stem `.gp`,
+      keeping `prepared/solo_wavs/` + active stem `prepared/mixes/` + clean `stems_manifest.json`
+      for instant future tab regeneration.
+    """
+    if stage not in {"post_triage", "post_assemble"}:
+        raise ValueError(f"Unsupported cleanup stage: {stage!r}")
+
+    root = Path(stems_dir)
+    rep = StemsCleanupReport()
+    if not root.exists() or not root.is_dir():
+        return rep
+
+    prep_dir = root / "prepared"
+    solo_dir = prep_dir / "solo_wavs"
+    mix_dir = prep_dir / "mixes"
+    yt_dir = prep_dir / "youtube"
+
+    def _unlink_tracked(fp: Path) -> None:
+        if fp.exists() and fp.is_file():
+            sz = fp.stat().st_size
+            fp.unlink()
+            rep.removed_files += 1
+            rep.reclaimed_bytes += sz
+            rep.pruned_paths.append(str(fp))
+
+    # 1. Raw top-level WAVs: ONLY delete when every discovered fretted part has a verified solo WAV
+    raw_audios = [p for p in root.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS]
+    if raw_audios and solo_dir.is_dir():
+        fretted_raw_parts: set[str] = set()
+        for p in raw_audios:
+            part = _classify_part_name(p.stem)
+            if part in {"lead", "rhythm", "bass", "guitar"}:
+                fretted_raw_parts.add(part)
+        solos_ready = bool(fretted_raw_parts) and all(
+            (solo_dir / f"{pt}.wav").is_file() and (solo_dir / f"{pt}.wav").stat().st_size > 1024
+            for pt in fretted_raw_parts
+        )
+        if solos_ready:
+            for raw_p in raw_audios:
+                _unlink_tracked(raw_p)
+
+    # 2. Unused non-fretted prepared WAVs (`keys`, `vocals`, `other`)
+    for extra in ("keys", "vocals", "other"):
+        _unlink_tracked(solo_dir / f"{extra}.wav")
+        _unlink_tracked(mix_dir / f"{extra}+drums.wav")
+
+    # 3. Unused `*+drums.wav` mixes
+    if keep_mix_parts is not None:
+        needed_mixes = {p.lower() for p in keep_mix_parts}
+    elif stage == "post_triage":
+        needed_mixes = {"lead", "rhythm", "guitar"} | _infer_needed_mix_parts_from_gps(root)
+        if yt_dir.is_dir():
+            for mp4 in yt_dir.glob("*.mp4"):
+                ml = mp4.stem.lower()
+                for pt in ("lead", "rhythm", "bass", "guitar"):
+                    if pt in ml:
+                        needed_mixes.add(pt)
+    else:
+        needed_mixes = _infer_needed_mix_parts_from_gps(root)
+
+    if mix_dir.is_dir():
+        for pt in ("lead", "rhythm", "bass", "guitar"):
+            if pt not in needed_mixes:
+                _unlink_tracked(mix_dir / f"{pt}+drums.wav")
+
+    # 4. Post-assemble finalization: prune finished YouTube MP4s & obsolete `-moises-local.gp` previews
+    if stage == "post_assemble":
+        if yt_dir.is_dir():
+            for f in list(yt_dir.iterdir()):
+                if f.is_file():
+                    _unlink_tracked(f)
+            if not any(yt_dir.iterdir()):
+                yt_dir.rmdir()
+
+        for local_gp in list(root.glob("*-moises-local.gp")):
+            _unlink_tracked(local_gp)
+        if master_stem:
+            for cand_dir in (root.resolve().parent.parent, root.resolve().parent.parent / "masters"):
+                if cand_dir.is_dir():
+                    _unlink_tracked(cand_dir / f"{master_stem}-moises-local.gp")
+
+    if mix_dir.is_dir() and not any(mix_dir.iterdir()):
+        mix_dir.rmdir()
+
+    # 5. Keep `stems_manifest.json` free of dangling file paths
+    manifest_p = prep_dir / "stems_manifest.json"
+    if manifest_p.is_file():
+        try:
+            mdata = json.loads(manifest_p.read_text(encoding="utf-8"))
+            mdata["input_dir"] = str(root.resolve())
+            mdata["output_dir"] = str(prep_dir.resolve())
+            if mdata.get("drums_wav") and not Path(mdata["drums_wav"]).exists():
+                mdata["drums_wav"] = None
+            cleaned_assets = []
+            for a in mdata.get("assets", []):
+                pk = str(a.get("part", "")).lower()
+                if pk not in {"lead", "rhythm", "bass", "guitar"}:
+                    continue
+                sw = solo_dir / f"{pk}.wav"
+                aw = mix_dir / f"{pk}+drums.wav"
+                yw_raw = a.get("youtube_mp4")
+                yw = (yt_dir / Path(yw_raw).name) if (yw_raw and yt_dir.is_dir()) else None
+                a["solo_wav"] = str(sw.resolve()) if sw.is_file() else None
+                a["anchored_wav"] = str(aw.resolve()) if aw.is_file() else None
+                a["youtube_mp4"] = str(yw.resolve()) if (yw is not None and yw.is_file()) else None
+                cleaned_assets.append(a)
+            mdata["assets"] = cleaned_assets
+            manifest_p.write_text(json.dumps(mdata, indent=2), encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return rep
+
+
+def cleanup_workspace(workspace_dir: str | Path = "workspace") -> StemsCleanupReport:
+    """Organize `workspace/` (`masters/` + clean `moises/<slug>/` folders) without touching active songs."""
+    ws = Path(workspace_dir)
+    total = StemsCleanupReport()
+    if not ws.is_dir():
+        return total
+
+    moises_root = ws / "moises"
+    masters_dir = ws / "masters"
+
+    # 1. Relocate any raw Master `.gp` files sitting at `workspace/` root into `workspace/masters/`
+    for gp in sorted(ws.glob("*.gp")):
+        if is_derived_gp_stem(gp.stem):
+            continue
+        masters_dir.mkdir(parents=True, exist_ok=True)
+        dest = masters_dir / gp.name
+        if dest.resolve() != gp.resolve():
+            shutil.move(str(gp), str(dest))
+            total.relocated_masters.append(str(dest))
+
+    # Collect stems of songs that already have a final `*-assembled.gp` at `workspace/` root
+    assembled_base_stems: set[str] = set()
+    for gp in ws.glob("*.gp"):
+        sl = gp.stem
+        for sfx in ("-moises-assembled", "-assembled"):
+            if sl.lower().endswith(sfx):
+                assembled_base_stems.add(sl[: len(sl) - len(sfx)].lower())
+                break
+
+    # Remove stale `*-moises-local.gp` at `workspace/` root or `workspace/masters/` if already assembled
+    for check_dir in (ws, masters_dir):
+        if not check_dir.is_dir():
+            continue
+        for local_gp in list(check_dir.glob("*-moises-local.gp")):
+            base_s = local_gp.stem[: len(local_gp.stem) - len("-moises-local")].lower()
+            if base_s in assembled_base_stems:
+                sz = local_gp.stat().st_size
+                local_gp.unlink()
+                total.removed_files += 1
+                total.reclaimed_bytes += sz
+                total.pruned_paths.append(str(local_gp))
+
+    if not moises_root.is_dir():
+        return total
+
+    def _norm_tokens(text: str) -> set[str]:
+        toks = [t for t in re.split(r"[^a-z0-9]+", text.lower()) if len(t) >= 3 and not t.isdigit()]
+        return set(toks)
+
+    assembled_token_sets = [_norm_tokens(s) for s in assembled_base_stems if _norm_tokens(s)]
+
+    for song_dir in sorted(d for d in moises_root.iterdir() if d.is_dir()):
+        # Determine whether this Moises folder already has a completed assembled GP at workspace/ root
+        local_previews = list(song_dir.glob("*-moises-local.gp"))
+        has_pending_mp4 = (song_dir / "prepared" / "youtube").is_dir() and any(
+            (song_dir / "prepared" / "youtube").glob("*.mp4")
+        )
+        is_completed = False
+        matched_master_stem: str | None = None
+        if local_previews:
+            lp_stem = local_previews[0].stem
+            base_raw = lp_stem[: len(lp_stem) - len("-moises-local")]
+            if base_raw.lower() in assembled_base_stems:
+                is_completed = True
+                matched_master_stem = base_raw
+        else:
+            slug_toks = _norm_tokens(song_dir.name)
+            if slug_toks and any(slug_toks <= a_toks or a_toks <= slug_toks for a_toks in assembled_token_sets):
+                is_completed = True
+            elif not has_pending_mp4 and any(
+                g for g in song_dir.glob("*.gp") if not is_derived_gp_stem(g.stem)
+            ):
+                is_completed = True
+
+        stage = "post_assemble" if is_completed else "post_triage"
+        sub = cleanup_moises_stems_dir(song_dir, stage=stage, master_stem=matched_master_stem)
+        total.removed_files += sub.removed_files
+        total.reclaimed_bytes += sub.reclaimed_bytes
+        total.pruned_paths.extend(sub.pruned_paths)
+
+    return total

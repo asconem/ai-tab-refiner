@@ -217,6 +217,7 @@ def fetch_youtube_audio(url_or_id: str, output_dir: str | Path = ".cache/youtube
     }
     if deno_exe:
         ydl_opts["js_runtimes"] = {"deno": {"path": deno_exe}}
+        ydl_opts["remote_components"] = ["ejs:github"]
 
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -312,6 +313,33 @@ def isolate_guitar_stem(audio_path: str | Path, cache_dir: str | Path) -> Path:
     return cached_wav
 
 
+_BASIC_PITCH_MEM_CACHE: dict[tuple[str, int, int], list[TranscribedNote]] = {}
+_MONO_AUDIO_CACHE: dict[tuple[str, int, int, int], tuple[np.ndarray, int]] = {}
+_TRACK_AUDIO_ARRAYS_CACHE: dict[tuple, tuple] = {}
+
+
+def load_mono_audio_cached(audio_path: str | Path, *, sr: int = 22050) -> tuple[np.ndarray, int]:
+    """Load mono waveform at `sr` with in-memory LRU caching across audit & refine passes."""
+    wav_p = Path(audio_path).resolve()
+    key: tuple[str, int, int, int] | None = None
+    try:
+        st = wav_p.stat()
+        key = (str(wav_p), st.st_mtime_ns, st.st_size, sr)
+        cached = _MONO_AUDIO_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        key = None
+
+    y_mono, loaded_sr = librosa.load(str(audio_path), sr=sr, mono=True)
+    y_mono.setflags(write=False)
+    if key is not None:
+        if len(_MONO_AUDIO_CACHE) >= 12:
+            _MONO_AUDIO_CACHE.pop(next(iter(_MONO_AUDIO_CACHE)))
+        _MONO_AUDIO_CACHE[key] = (y_mono, int(loaded_sr))
+    return y_mono, int(loaded_sr)
+
+
 def transcribe_stem_basic_pitch(
     stem_wav: str | Path,
     cache_json: str | Path,
@@ -323,8 +351,21 @@ def transcribe_stem_basic_pitch(
 
     json_path = Path(cache_json)
     if json_path.exists() and json_path.stat().st_size > 0:
+        try:
+            jst = json_path.stat()
+            jkey = (str(json_path.resolve()), jst.st_mtime_ns, jst.st_size)
+            cached_bp = _BASIC_PITCH_MEM_CACHE.get(jkey)
+            if cached_bp is not None:
+                return list(cached_bp)
+        except OSError:
+            jkey = None
         payload = json.loads(json_path.read_text(encoding="utf-8"))
-        return [TranscribedNote(**item) for item in payload.get("notes", [])]
+        parsed_bp = [TranscribedNote(**item) for item in payload.get("notes", [])]
+        if jkey is not None:
+            if len(_BASIC_PITCH_MEM_CACHE) >= 24:
+                _BASIC_PITCH_MEM_CACHE.pop(next(iter(_BASIC_PITCH_MEM_CACHE)))
+            _BASIC_PITCH_MEM_CACHE[jkey] = parsed_bp
+        return list(parsed_bp)
 
     if importlib.util.find_spec("basic_pitch") is None or importlib.util.find_spec("onnxruntime") is None:
         raise RuntimeError(
@@ -568,56 +609,114 @@ def compute_bar_audio_features(
     hop_length: int = 512,
     edge_trim_sec: float = 0.05,
     include_sibling_bleed: bool = True,
+    cache_dir: str | Path | None = None,
 ) -> dict[int, BarAudioFeatures]:
     """Compute per-bar CQT chroma, relative RMS loudness (dB), percussive attack count, and sibling bleed."""
     wav_p = Path(guitar_wav).resolve()
     cache_key: tuple | None = None
+    disk_cache_path: Path | None = None
+    track_arrays_key: tuple | None = None
     try:
         st = wav_p.stat()
-        w_sig = (
-            len(bar_windows),
-            round(bar_windows[0].start_sec, 4) if bar_windows else 0.0,
-            round(bar_windows[-1].end_sec, 4) if bar_windows else 0.0,
-            round(bar_windows[len(bar_windows) // 2].start_sec, 4) if bar_windows else 0.0,
+        win_digest = hashlib.sha256(
+            "|".join(f"{w.bar_index}:{w.start_sec:.4f}:{w.end_sec:.4f}" for w in bar_windows).encode("utf-8")
+        ).hexdigest()[:12]
+        sib_paths = (
+            {k: v for k, v in find_sibling_stem_wavs(guitar_wav).items() if k in {"vocals", "piano", "other"}}
+            if include_sibling_bleed
+            else {}
+        )
+        sib_sig = tuple(
+            sorted((k, str(p.resolve()), p.stat().st_mtime_ns, p.stat().st_size) for k, p in sib_paths.items())
         )
         cache_key = (
             str(wav_p),
             st.st_mtime_ns,
             st.st_size,
-            w_sig,
+            win_digest,
             sr,
             hop_length,
             round(edge_trim_sec, 4),
             include_sibling_bleed,
+            sib_sig,
         )
         cached = _BAR_FEATURES_CACHE.get(cache_key)
         if cached is not None:
             return dict(cached)
+
+        track_arrays_key = (
+            str(wav_p),
+            st.st_mtime_ns,
+            st.st_size,
+            sr,
+            hop_length,
+            include_sibling_bleed,
+            sib_sig,
+        )
+        if cache_dir is not None:
+            sib_digest = hashlib.sha256(repr(sib_sig).encode("utf-8")).hexdigest()[:8]
+            cfg_tag = f"{win_digest}_{sr}_{hop_length}_{edge_trim_sec:.3f}_{int(include_sibling_bleed)}_{sib_digest}"
+            disk_cache_path = Path(cache_dir) / "stems" / _audio_cache_key(wav_p) / f"bar_features_{cfg_tag}.json"
+            if disk_cache_path.exists() and disk_cache_path.stat().st_size > 0:
+                raw_payload = json.loads(disk_cache_path.read_text(encoding="utf-8"))
+                loaded_feats = {
+                    int(item["bar_index"]): BarAudioFeatures(
+                        bar_index=int(item["bar_index"]),
+                        chroma_unit=tuple(float(x) for x in item["chroma_unit"]),
+                        rms_db=float(item["rms_db"]),
+                        bleed_pcs=frozenset(int(x) for x in item.get("bleed_pcs", [])),
+                        waveform_attack_count=(
+                            int(item["waveform_attack_count"])
+                            if item.get("waveform_attack_count") is not None
+                            else None
+                        ),
+                    )
+                    for item in raw_payload.get("bars", [])
+                }
+                if len(_BAR_FEATURES_CACHE) >= 32:
+                    _BAR_FEATURES_CACHE.pop(next(iter(_BAR_FEATURES_CACHE)))
+                _BAR_FEATURES_CACHE[cache_key] = dict(loaded_feats)
+                return loaded_feats
     except OSError:
         cache_key = None
+        disk_cache_path = None
+        track_arrays_key = None
 
-    y_g, loaded_sr = librosa.load(str(guitar_wav), sr=sr, mono=True)
-    if len(y_g) == 0:
-        return {}
+    cached_arrays = _TRACK_AUDIO_ARRAYS_CACHE.get(track_arrays_key) if track_arrays_key is not None else None
+    if cached_arrays is not None:
+        y_g, loaded_sr, chroma_g, rms_g, ref_rms, sibling_data = cached_arrays
+    else:
+        y_g, loaded_sr = load_mono_audio_cached(guitar_wav, sr=sr)
+        if len(y_g) == 0:
+            return {}
+        chroma_g = librosa.feature.chroma_cqt(y=y_g, sr=loaded_sr, hop_length=hop_length, norm=None)
+        rms_g = librosa.feature.rms(y=y_g, hop_length=hop_length)[0]
+        ref_rms = float(np.percentile(rms_g, 95)) if len(rms_g) > 0 else 1e-6
+        ref_rms = max(ref_rms, 1e-6)
+        sibling_data: list[tuple[str, np.ndarray, np.ndarray]] = []
+        if include_sibling_bleed:
+            for name, path in find_sibling_stem_wavs(guitar_wav).items():
+                if name not in {"vocals", "piano", "other"}:
+                    continue
+                y_s, _ = load_mono_audio_cached(path, sr=loaded_sr)
+                if len(y_s) == 0:
+                    continue
+                s_rms = librosa.feature.rms(y=y_s, hop_length=hop_length)[0]
+                s_chroma = librosa.feature.chroma_cqt(y=y_s, sr=loaded_sr, hop_length=hop_length, norm=None)
+                sibling_data.append((name, s_rms, s_chroma))
+        if track_arrays_key is not None:
+            if len(_TRACK_AUDIO_ARRAYS_CACHE) >= 8:
+                _TRACK_AUDIO_ARRAYS_CACHE.pop(next(iter(_TRACK_AUDIO_ARRAYS_CACHE)))
+            _TRACK_AUDIO_ARRAYS_CACHE[track_arrays_key] = (
+                y_g,
+                loaded_sr,
+                chroma_g,
+                rms_g,
+                ref_rms,
+                sibling_data,
+            )
 
-    chroma_g = librosa.feature.chroma_cqt(y=y_g, sr=loaded_sr, hop_length=hop_length, norm=None)
-    rms_g = librosa.feature.rms(y=y_g, hop_length=hop_length)[0]
-    ref_rms = float(np.percentile(rms_g, 95)) if len(rms_g) > 0 else 1e-6
-    ref_rms = max(ref_rms, 1e-6)
     wav_attacks_by_bar = _estimate_bar_waveform_attacks(y_g, loaded_sr, ref_rms, bar_windows)
-
-    # Optionally load vocals/piano/other stems to identify bleed leaking into guitar.wav
-    sibling_data: list[tuple[str, np.ndarray, np.ndarray]] = []
-    if include_sibling_bleed:
-        for name, path in find_sibling_stem_wavs(guitar_wav).items():
-            if name not in {"vocals", "piano", "other"}:
-                continue
-            y_s, _ = librosa.load(str(path), sr=loaded_sr, mono=True)
-            if len(y_s) == 0:
-                continue
-            s_rms = librosa.feature.rms(y=y_s, hop_length=hop_length)[0]
-            s_chroma = librosa.feature.chroma_cqt(y=y_s, sr=loaded_sr, hop_length=hop_length, norm=None)
-            sibling_data.append((name, s_rms, s_chroma))
 
     features: dict[int, BarAudioFeatures] = {}
     n_frames = chroma_g.shape[1]
@@ -668,6 +767,28 @@ def compute_bar_audio_features(
         if len(_BAR_FEATURES_CACHE) >= 32:
             _BAR_FEATURES_CACHE.pop(next(iter(_BAR_FEATURES_CACHE)))
         _BAR_FEATURES_CACHE[cache_key] = dict(features)
+    if disk_cache_path is not None:
+        try:
+            disk_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            disk_cache_path.write_text(
+                json.dumps(
+                    {
+                        "bars": [
+                            {
+                                "bar_index": f.bar_index,
+                                "chroma_unit": list(f.chroma_unit),
+                                "rms_db": f.rms_db,
+                                "bleed_pcs": sorted(f.bleed_pcs),
+                                "waveform_attack_count": f.waveform_attack_count,
+                            }
+                            for f in features.values()
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
     return features
 
 
@@ -991,7 +1112,7 @@ def audit_tab_against_audio(
             tab_notes_by_bar[note.bar_index].append(note)
             track_note_counts_by_bar[note.bar_index][idx] += 1
 
-    bar_features = compute_bar_audio_features(guitar_wav, windows)
+    bar_features = compute_bar_audio_features(guitar_wav, windows, cache_dir=cache_root)
 
     bar_audits = compare_tab_and_audio_bars(
         tab_notes_by_bar=tab_notes_by_bar,

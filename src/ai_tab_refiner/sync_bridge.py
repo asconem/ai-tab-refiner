@@ -34,9 +34,9 @@ def _get_ffmpeg_exe() -> str:
 
 
 def _cache_key(gp_path: Path, audio_path: Path) -> str:
-    gp_stat = gp_path.stat()
+    gp_digest = hashlib.sha256(gp_path.read_bytes()).hexdigest()[:16]
     au_stat = audio_path.stat()
-    sig = f"{gp_path.name}:{gp_stat.st_size}:{int(gp_stat.st_mtime)}|{audio_path.name}:{au_stat.st_size}:{int(au_stat.st_mtime)}"
+    sig = f"{gp_digest}|{audio_path.name}:{au_stat.st_size}:{int(au_stat.st_mtime)}"
     return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
 
 

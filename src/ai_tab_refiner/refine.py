@@ -39,6 +39,7 @@ from ai_tab_refiner.ears import (
     compute_bar_audio_features,
     isolate_guitar_stem,
     load_bar_windows,
+    load_mono_audio_cached,
     transcribe_stem_basic_pitch,
 )
 from ai_tab_refiner.gp_io import (
@@ -90,6 +91,7 @@ class RefineConfig:
 
     max_fret: int = 22
     protected_ghost_bars: frozenset[int] = frozenset()
+    protected_fill_bars: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -209,8 +211,14 @@ def _measure_waveform_bend_semitones(
     end_sec: float,
     tab_midi: int,
     cfg: RefineConfig,
+    *,
+    tuning_offset_st: float = 0.0,
 ) -> tuple[float, float, float] | None:
     """Measure upward pitch bend in `audio_mono` over `[start_sec, end_sec]`.
+
+    `tuning_offset_st` (in `[-0.45, +0.45]` semitones, estimated globally via
+    `librosa.estimate_tuning`) normalizes non-440 Hz live/vintage recordings
+    (e.g. `435 Hz` = `-0.20 st`) back onto the concert `A=440` tab MIDI grid.
 
     Returns `(quantized_bend_semitones, onset_midi, peak_midi)` if a genuine smooth
     upward bend matching `tab_midi` is detected, otherwise `None`.
@@ -243,7 +251,7 @@ def _measure_waveform_bend_semitones(
     if peak_rms < 1e-4:
         return None
 
-    midi_track = 69.0 + 12.0 * np.log2(np.maximum(f0, 1e-6) / 440.0)
+    midi_track = 69.0 + 12.0 * np.log2(np.maximum(f0, 1e-6) / 440.0) - tuning_offset_st
     voiced = rms >= (0.25 * peak_rms)
 
     split = max(2, int(n_frames * 0.30))
@@ -326,7 +334,7 @@ def _quantize_bar_fill(
         picked: list[TranscribedNote] = []
         seen_midi: set[int] = set()
         for c in cands:
-            if c.midi not in seen_midi:
+            if c.midi not in seen_midi and all(abs(c.midi - m) >= 3 for m in seen_midi):
                 seen_midi.add(c.midi)
                 picked.append(c)
             if len(picked) >= 2:
@@ -399,6 +407,7 @@ def propose_refinements(
     bar_windows: Sequence[BarWindow],
     *,
     context_tracks: Sequence[int] | None = None,
+    fill_context_tracks: Sequence[int] | None = None,
     audio_mono: np.ndarray | None = None,
     sample_rate: int | None = None,
     bar_features: Mapping[int, BarAudioFeatures] | None = None,
@@ -416,6 +425,11 @@ def propose_refinements(
     ctx_tracks = list(dict.fromkeys(context_tracks if context_tracks is not None else [target_track]))
     if target_track not in ctx_tracks:
         ctx_tracks.insert(0, target_track)
+    fill_ctx_tracks = list(
+        dict.fromkeys(fill_context_tracks if fill_context_tracks is not None else ctx_tracks)
+    )
+    if target_track not in fill_ctx_tracks:
+        fill_ctx_tracks.insert(0, target_track)
 
     win_by_bar = {w.bar_index: w for w in bar_windows}
     master_bars = doc.get_master_bars()
@@ -423,15 +437,19 @@ def propose_refinements(
 
     # Build sibling-track pitch windows so we don't confuse another guitar's notes with target_track
     sibling_notes_by_bar: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
+    fill_sibling_midis_by_bar: dict[int, list[int]] = defaultdict(list)
     all_ctx_nonmuted_by_bar: dict[int, int] = defaultdict(int)
 
-    for tid in ctx_tracks:
+    for tid in dict.fromkeys([*ctx_tracks, *fill_ctx_tracks]):
         beats_t = doc.get_track_beats(tid, include_rests=True)
         for beat, bs, be in _compute_beat_windows(beats_t, win_by_bar, bar_q_map):
             for n in beat.notes:
                 if not n.muted:
-                    all_ctx_nonmuted_by_bar[beat.bar_index] += 1
-                    if tid != target_track:
+                    if tid in fill_ctx_tracks:
+                        all_ctx_nonmuted_by_bar[beat.bar_index] += 1
+                        if tid != target_track:
+                            fill_sibling_midis_by_bar[beat.bar_index].append(n.midi)
+                    if tid in ctx_tracks and tid != target_track:
                         sibling_notes_by_bar[beat.bar_index].append((bs, be, n.midi))
 
     target_beats = doc.get_track_beats(target_track, include_rests=True)
@@ -445,12 +463,46 @@ def propose_refinements(
             if an.end_sec >= win.start_sec - 0.10 and an.start_sec <= win.end_sec + 0.10:
                 audio_by_bar[win.bar_index].append(an)
 
-    # Track global peak RMS of guitar.wav for ghost-note silence checks
+    # Track global peak RMS of guitar.wav for ghost-note silence checks, plus detect
+    # Moises stem-routing dropouts (e.g. lo-fi bass routed into Rhythm/Other on >=50% of active bars)
+    is_bass_track = (
+        "bass" in track.instrument_type.lower()
+        or "bass" in track.name.lower()
+        or (bool(track.tuning) and min(track.tuning) < 36)
+    )
     global_peak_rms: float | None = None
+    bar_seg_rms_by_idx: dict[int, float] = {}
+    stem_has_routing_dropout = False
+    tuning_offset_st = 0.0
     if audio_mono is not None and sample_rate is not None and len(audio_mono) > 0:
+        if cfg.enable_bend_insertion and not is_bass_track:
+            import warnings
+
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    est_tun = float(librosa.estimate_tuning(y=audio_mono, sr=sample_rate))
+                tuning_offset_st = float(np.clip(est_tun, -0.45, 0.45))
+            except Exception:
+                tuning_offset_st = 0.0
         frame_rms = librosa.feature.rms(y=audio_mono, frame_length=2048, hop_length=1024)[0]
         if len(frame_rms) > 0:
             global_peak_rms = float(np.percentile(frame_rms, 99))
+        for win in bar_windows:
+            bi0 = max(0, int(win.start_sec * sample_rate))
+            bi1 = min(len(audio_mono), int(win.end_sec * sample_rate))
+            bseg = audio_mono[bi0:bi1]
+            bar_seg_rms_by_idx[win.bar_index] = float(np.sqrt(np.mean(bseg * bseg))) if len(bseg) > 0 else 0.0
+        if len(target_nonempty_bars) >= 8 and global_peak_rms and global_peak_rms > 1e-5:
+            dropout_bars = 0
+            for b_idx in target_nonempty_bars:
+                b_rms = bar_seg_rms_by_idx.get(b_idx, 0.0)
+                abs_db = 20.0 * math.log10(max(b_rms, 1e-12))
+                rel_db = 20.0 * math.log10(max(b_rms, 1e-12) / global_peak_rms)
+                if abs_db <= -48.0 and rel_db <= -30.0:
+                    dropout_bars += 1
+            if (dropout_bars / len(target_nonempty_bars)) >= 0.50:
+                stem_has_routing_dropout = True
 
     result = RefineResult(
         gp_file=str(doc.source_path or ""),
@@ -478,11 +530,20 @@ def propose_refinements(
                     bar_tab_pcs[bt.bar_index].add(nn.midi % 12)
                     bar_target_notes[bt.bar_index].append(nn)
 
-    is_bass_track = (
-        "bass" in track.instrument_type.lower()
-        or "bass" in track.name.lower()
-        or (bool(track.tuning) and min(track.tuning) < 36)
-    )
+    other_guitar_pcs_by_bar: dict[int, set[int]] = defaultdict(set)
+    if not is_bass_track:
+        for t_info in doc.list_tracks():
+            if (
+                t_info.track_index == target_track
+                or not t_info.is_fretted
+                or "bass" in t_info.instrument_type.lower()
+                or "bass" in t_info.name.lower()
+                or (bool(t_info.tuning) and min(t_info.tuning) < 36)
+            ):
+                continue
+            for n_other in doc.get_track_notes(t_info.track_index):
+                if not n_other.muted:
+                    other_guitar_pcs_by_bar[n_other.bar_index].add(n_other.midi % 12)
     bass_fill_max_midi: int | None = None
     if is_bass_track:
         existing_midis = sorted(n.midi for ns in bar_target_notes.values() for n in ns)
@@ -528,13 +589,19 @@ def propose_refinements(
                 and an.confidence >= cfg.cqt_fix_min_bp_confidence
                 and min(an.end_sec, win.end_sec) - max(an.start_sec, win.start_sec) >= 0.05
             ]
-            if len(strong_dom_bp) < cfg.cqt_fix_min_bp_count:
+            if not strong_dom_bp:
                 continue
+            bar_span = max(0.25, win.end_sec - win.start_sec)
             midi_scores: dict[int, list[float]] = defaultdict(list)
+            midi_durs: dict[int, float] = defaultdict(float)
             for an in strong_dom_bp:
                 midi_scores[an.midi].append(an.confidence)
-            dom_midi, confs = max(midi_scores.items(), key=lambda kv: (len(kv[1]), sum(kv[1])))
-            if len(confs) >= cfg.cqt_fix_min_bp_count:
+                midi_durs[an.midi] += max(0.0, min(an.end_sec, win.end_sec) - max(an.start_sec, win.start_sec))
+            dom_midi, confs = max(
+                midi_scores.items(),
+                key=lambda kv: (len(kv[1]), midi_durs[kv[0]], sum(kv[1])),
+            )
+            if len(confs) >= cfg.cqt_fix_min_bp_count or midi_durs[dom_midi] >= 0.45 * bar_span:
                 bar_cqt_replacement[bar_idx] = (dom_midi, dom_cqt, max(confs), len(confs))
 
     prev_neighbor_midis: dict[int, set[int]] = {}
@@ -553,6 +620,170 @@ def propose_refinements(
             next_neighbor_midis[tb_idx] = {nn.midi for nn in n_bt.notes}
             next_neighbor_start[tb_idx] = n_start
 
+    # --- Pass A0: Connected Multi-Bar Tied-Chain CQT Wrong-Note Substitution ---
+    # Songsterr AI's autoregressive decoder can lock onto a multi-bar tied whole-note loop
+    # (e.g. tying C#4 across bars while the solo stem screams F4 at >= 0.71 CQT with 0 C# hits).
+    # Updating all notes in a verified single-note tie chain simultaneously preserves 100% tie consistency.
+    if cfg.enable_pitch_correction and bar_features is not None:
+        by_voice_tb: dict[int, list[tuple[int, BeatRecord, float, float]]] = defaultdict(list)
+        for idx_tb, (bt, bs, be) in enumerate(timed_beats):
+            by_voice_tb[bt.voice_slot].append((idx_tb, bt, bs, be))
+
+        for v_items in by_voice_tb.values():
+            pos = 0
+            while pos < len(v_items):
+                idx0, bt0, bs0, be0 = v_items[pos]
+                if len(bt0.notes) != 1 or not bt0.notes[0].tie_origin or bt0.notes[0].tie_destination:
+                    pos += 1
+                    continue
+                n0 = bt0.notes[0]
+                chain: list[tuple[int, BeatRecord, float, float, NoteRecord]] = [(idx0, bt0, bs0, be0, n0)]
+                cur = pos + 1
+                while cur < len(v_items):
+                    idx_c, bt_c, bs_c, be_c = v_items[cur]
+                    if len(bt_c.notes) != 1:
+                        break
+                    nc = bt_c.notes[0]
+                    if not nc.tie_destination or nc.midi != n0.midi:
+                        break
+                    chain.append((idx_c, bt_c, bs_c, be_c, nc))
+                    cur += 1
+                    if not nc.tie_origin:
+                        break
+                pos = max(pos + 1, cur)
+
+                if len(chain) < 2:
+                    continue
+                chain_bars = sorted({bt_c.bar_index for _, bt_c, _, _, _ in chain})
+                total_q = sum(bt_c.duration_quarters for _, bt_c, _, _, _ in chain)
+                if len(chain_bars) < 2 or total_q < 4.0:
+                    continue
+                if any(
+                    nc.muted
+                    or nc.has_bend
+                    or nc.hopo_origin
+                    or nc.hopo_destination
+                    or (nc.slide_flags is not None and nc.slide_flags != 0)
+                    or nc.occurrence_key in mutated_occurrences
+                    for _, _, _, _, nc in chain
+                ):
+                    continue
+
+                written_midi = n0.midi
+                written_pc = written_midi % 12
+                anchor_dom_pcs: set[int] = set()
+                best_anchor_cqt = 0.0
+                for _, bt_c, _, _, _ in chain:
+                    if bt_c.duration_quarters < 3.5:
+                        continue
+                    f_anch = bar_features.get(bt_c.bar_index)
+                    if f_anch is None or f_anch.rms_db < cfg.min_fill_rms_db:
+                        continue
+                    d_pc = int(np.argmax(f_anch.chroma_unit))
+                    d_cqt = float(f_anch.chroma_unit[d_pc])
+                    w_cqt = float(f_anch.chroma_unit[written_pc])
+                    if (
+                        d_pc != written_pc
+                        and d_pc not in f_anch.bleed_pcs
+                        and d_cqt >= 0.70
+                        and (d_cqt - w_cqt) >= 0.30
+                    ):
+                        anchor_dom_pcs.add(d_pc)
+                        best_anchor_cqt = max(best_anchor_cqt, d_cqt)
+                if len(anchor_dom_pcs) != 1:
+                    continue
+                dom_pc = next(iter(anchor_dom_pcs))
+
+                if not all(
+                    bar_features.get(bi) is not None
+                    and bar_features[bi].chroma_unit[dom_pc] > bar_features[bi].chroma_unit[written_pc]
+                    for bi in chain_bars
+                ):
+                    continue
+
+                c_start = chain[0][2]
+                c_end = chain[-1][3]
+                chain_audio = [
+                    an
+                    for an in audio_notes
+                    if min(an.end_sec, c_end) - max(an.start_sec, c_start) >= 0.05
+                ]
+                if any((an.midi % 12 == written_pc) and an.confidence >= 0.45 for an in chain_audio):
+                    continue
+
+                max_chain_midi_diff = (
+                    24
+                    if (is_bass_track and (bass_fill_max_midi is None or written_midi >= 45))
+                    else 12
+                )
+                dom_by_midi: dict[int, list[TranscribedNote]] = defaultdict(list)
+                for an in chain_audio:
+                    if (
+                        an.midi % 12 == dom_pc
+                        and an.confidence >= 0.46
+                        and abs(an.midi - written_midi) <= max_chain_midi_diff
+                        and (not is_bass_track or bass_fill_max_midi is None or an.midi <= bass_fill_max_midi)
+                    ):
+                        dom_by_midi[an.midi].append(an)
+                if not dom_by_midi:
+                    continue
+                dom_midi, dom_notes = max(
+                    dom_by_midi.items(),
+                    key=lambda kv: (
+                        len(kv[1]),
+                        sum(max(0.0, min(a.end_sec, c_end) - max(a.start_sec, c_start)) for a in kv[1]),
+                    ),
+                )
+                dom_dur = sum(max(0.0, min(a.end_sec, c_end) - max(a.start_sec, c_start)) for a in dom_notes)
+                dom_max_conf = max(a.confidence for a in dom_notes)
+                if len(dom_notes) < 2 or dom_max_conf < 0.50 or dom_dur < 0.50:
+                    continue
+
+                border_adj = prev_neighbor_midis.get(chain[0][0], set()) | next_neighbor_midis.get(
+                    chain[-1][0], set()
+                )
+                if dom_midi in border_adj:
+                    continue
+
+                ref_s, ref_f = prev_neighbor_sf.get(chain[0][0], (n0.string_idx, n0.fret))
+                sf = _closest_string_fret(
+                    dom_midi,
+                    track.tuning,
+                    track.capo,
+                    ref_s,
+                    ref_f,
+                    max_fret=cfg.max_fret,
+                )
+                if sf is None:
+                    continue
+                new_s, new_f = sf
+                for _, bt_c, bs_c, _, nc in chain:
+                    result.pitch_updates.append(
+                        NotePitchUpdate(
+                            occurrence_key=nc.occurrence_key,
+                            new_midi=dom_midi,
+                            new_string=new_s,
+                            new_fret=new_f,
+                        )
+                    )
+                    mutated_occurrences.add(nc.occurrence_key)
+                    result.changes.append(
+                        RefineChange(
+                            kind="pitch_correction",
+                            bar_index=bt_c.bar_index,
+                            timestamp_sec=round(bs_c, 3),
+                            before=f"{midi_to_note_name(nc.midi)} (s{nc.string_idx}:f{nc.fret})",
+                            after=f"{midi_to_note_name(dom_midi)} (s{new_s}:f{new_f})",
+                            confidence=round(dom_max_conf, 3),
+                            evidence=(
+                                f"tied-chain CQT #1 peak {midi_to_note_name(dom_midi)} ({best_anchor_cqt:.2f}, "
+                                f"{len(dom_notes)} BP hits, {dom_dur:.2f}s); tab {midi_to_note_name(nc.midi)} "
+                                f"unsupported (0 BP hits)"
+                            ),
+                            occurrence_key=nc.occurrence_key,
+                        )
+                    )
+
     for tb_idx, (beat, b_start, b_end) in enumerate(timed_beats):
         if beat.notes:
             non_open = [n.fret for n in beat.notes if n.fret > 0]
@@ -568,6 +799,7 @@ def propose_refinements(
         # --- Pass B: Ghost / Hallucinated Note Deletion ---
         if (
             cfg.enable_ghost_deletion
+            and not stem_has_routing_dropout
             and beat.bar_index not in cfg.protected_ghost_bars
             and global_peak_rms
             and global_peak_rms > 1e-5
@@ -815,8 +1047,9 @@ def propose_refinements(
                             )
 
         # --- Pass C: Bend Annotation Insertion ---
-        # Skip bass tracks and very low guitar notes (open strings / Low E frets 0-2)
+        # Skip bass tracks and very low guitar notes (open strings / Low string first octave)
         # where YIN F0 tracking confuses slides or power-chord root changes with string bends.
+        min_bend_midi = (min(track.tuning) + track.capo + 12) if track.tuning else 52
         if (
             cfg.enable_bend_insertion
             and not is_bass_track
@@ -824,7 +1057,7 @@ def propose_refinements(
             and not is_legato_articulated
             and not note.has_bend
             and note.fret >= 2
-            and note.midi >= 52
+            and note.midi >= min_bend_midi
             and audio_mono is not None
             and sample_rate is not None
         ):
@@ -838,6 +1071,7 @@ def propose_refinements(
                 bend_end,
                 note.midi,
                 cfg,
+                tuning_offset_st=tuning_offset_st,
             )
             if bend_res is not None:
                 q_bend, onset_m, peak_m = bend_res
@@ -885,12 +1119,43 @@ def propose_refinements(
     if cfg.enable_bar_fills:
         for win in bar_windows:
             bar_idx = win.bar_index
-            if bar_idx in target_nonempty_bars or all_ctx_nonmuted_by_bar.get(bar_idx, 0) > 0:
+            if bar_idx in cfg.protected_fill_bars or bar_idx in target_nonempty_bars:
                 continue
-            # RMS loudness gate: never hallucinate guitar fills into quiet bass breaks / silence
-            if bar_features is not None:
-                feat_bar = bar_features.get(bar_idx)
-                if feat_bar is not None and feat_bar.rms_db < cfg.min_fill_rms_db:
+            sib_fill_midis = fill_sibling_midis_by_bar.get(bar_idx, [])
+            sibling_occupied = all_ctx_nonmuted_by_bar.get(bar_idx, 0) > 0
+            # RMS loudness gate: never hallucinate guitar fills into quiet bass breaks / faint cross-stem bleed
+            feat_bar = bar_features.get(bar_idx) if bar_features is not None else None
+            if feat_bar is not None and feat_bar.rms_db < cfg.min_fill_rms_db:
+                continue
+            if sibling_occupied:
+                # In full multi-stem builds, suppress fills when a sibling guitar already covers the bar,
+                # EXCEPT when auditing an isolated per-track solo stem (`len(ctx_tracks) == 1`, never a
+                # shared/combined `guitar.wav` where loud RMS comes from the sibling guitar itself!) that is
+                # blazing loud (>= -8 dB) with >= 3 high-confidence solo notes in a distinctly higher register.
+                if (
+                    len(ctx_tracks) != 1
+                    or is_bass_track
+                    or feat_bar is None
+                    or feat_bar.rms_db < -8.0
+                    or not sib_fill_midis
+                ):
+                    continue
+                sib_max_m = max(sib_fill_midis)
+                sib_pcs_set = {m % 12 for m in sib_fill_midis}
+                distinct_solo_hits = [
+                    an
+                    for an in audio_by_bar.get(bar_idx, [])
+                    if an.confidence >= 0.55
+                    and min(an.end_sec, win.end_sec) - max(an.start_sec, win.start_sec) >= 0.04
+                    and (an.midi >= sib_max_m + 7 or (an.midi % 12 not in sib_pcs_set and an.midi >= sib_max_m))
+                ]
+                if len(distinct_solo_hits) < 3:
+                    continue
+            if bar_idx in bar_seg_rms_by_idx and global_peak_rms and global_peak_rms > 1e-5:
+                b_rms = bar_seg_rms_by_idx[bar_idx]
+                abs_bfs_db = 20.0 * math.log10(max(b_rms, 1e-12))
+                rel_peak_db = 20.0 * math.log10(max(b_rms, 1e-12) / global_peak_rms)
+                if abs_bfs_db < -34.0 or rel_peak_db < (cfg.min_fill_rms_db - 2.0):
                     continue
             bar_audio = [
                 an
@@ -919,6 +1184,18 @@ def propose_refinements(
             inserted_notes = [n for bt in fill.beats for n in bt.notes]
             if not inserted_notes:
                 continue
+            if not is_bass_track and feat_bar is not None and feat_bar.rms_db < -7.5:
+                other_gpcs = other_guitar_pcs_by_bar.get(bar_idx)
+                if other_gpcs:
+                    ins_midis = sorted(n.midi for n in inserted_notes)
+                    ins_median = ins_midis[len(ins_midis) // 2]
+                    ins_pcs = {m % 12 for m in ins_midis}
+                    if (
+                        ins_median <= 53
+                        and ins_midis[0] <= 50
+                        and (len(ins_pcs & other_gpcs) / max(1, len(ins_pcs)) >= 0.75)
+                    ):
+                        continue
             mean_conf = round(sum(a.confidence for a in used_audio) / len(used_audio), 3)
             after_summary = ", ".join(
                 f"{midi_to_note_name(n.midi)}(s{n.string_idx}:f{n.fret})" for n in inserted_notes
@@ -962,6 +1239,7 @@ def refine_track_against_audio(
     target_track: int,
     *,
     context_tracks: Sequence[int] | None = None,
+    fill_context_tracks: Sequence[int] | None = None,
     cache_dir: str | Path = ".cache",
     sync_map_path: str | Path | None = None,
     default_bpm: float | None = None,
@@ -1002,11 +1280,11 @@ def refine_track_against_audio(
     )
 
     cfg = config or RefineConfig()
-    bar_features = compute_bar_audio_features(guitar_wav, windows)
+    bar_features = compute_bar_audio_features(guitar_wav, windows, cache_dir=cache_root)
     audio_mono: np.ndarray | None = None
     sr: int | None = None
-    if cfg.enable_bend_insertion or cfg.enable_ghost_deletion:
-        audio_mono, sr = librosa.load(str(guitar_wav), sr=22050, mono=True)
+    if cfg.enable_bend_insertion or cfg.enable_ghost_deletion or cfg.enable_bar_fills:
+        audio_mono, sr = load_mono_audio_cached(guitar_wav, sr=22050)
 
     if sync_map_path is not None:
         sync_source = f"sync_map:{sync_map_path}"
@@ -1025,6 +1303,7 @@ def refine_track_against_audio(
         audio_notes=audio_notes,
         bar_windows=windows,
         context_tracks=context_tracks,
+        fill_context_tracks=fill_context_tracks,
         audio_mono=audio_mono,
         sample_rate=sr,
         bar_features=bar_features,
