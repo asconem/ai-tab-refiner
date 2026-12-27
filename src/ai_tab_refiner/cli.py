@@ -56,15 +56,20 @@ from ai_tab_refiner.refine import (
 )
 from ai_tab_refiner.report import format_timestamp, write_html_report, write_markdown_report
 from ai_tab_refiner.stems import (
+    YouTubeStemUploader,
+    YouTubeUploadResult,
     _classify_part_name,
+    authorize_youtube_loopback,
     cleanup_moises_stems_dir,
     cleanup_workspace,
     create_stem_separator,
     derive_song_slug,
     has_existing_separated_stems,
+    load_youtube_client_credentials,
     prep_moises_stems,
     relocate_workspace_master_gp,
     sync_manifest_track_tunings,
+    upload_stem_mp4s_for_dir,
     wrap_audio_to_youtube_mp4,
 )
 from ai_tab_refiner.sync_bridge import generate_sync_map_with_songsterr_runner
@@ -735,6 +740,28 @@ def prep_stems(
     ),
     drums_db: float = typer.Option(-6.0, "--drums-db", help="Drums gain in dB when mixing solo stems with drums."),
     skip_mp4: bool = typer.Option(False, "--skip-mp4", help="Generate WAV mixes only (skip YouTube MP4 rendering)."),
+    upload_youtube: bool = typer.Option(
+        False,
+        "--upload-youtube/--no-upload-youtube",
+        help="Automatically upload generated fretted stem .mp4s to YouTube as Unlisted (`selfDeclaredMadeForKids=False`).",
+    ),
+    youtube_client_secrets: Optional[Path] = typer.Option(
+        None,
+        "--youtube-client-secrets",
+        envvar="YOUTUBE_CLIENT_SECRETS",
+        help="Google Cloud Desktop OAuth 2.0 client_secret.json path.",
+    ),
+    youtube_token_cache: Optional[Path] = typer.Option(
+        None,
+        "--youtube-token-cache",
+        envvar="YOUTUBE_TOKEN_CACHE",
+        help="Cached YouTube OAuth token JSON path (default: .cache/youtube_oauth_token.json).",
+    ),
+    force_upload: bool = typer.Option(
+        False,
+        "--force-upload",
+        help="Force YouTube upload even if an identical MP4 SHA-256 was already uploaded.",
+    ),
 ) -> None:
     """Mix Moises stems with drums (or wrap pre-mixed files) into compact YouTube-ready MP4s."""
     try:
@@ -748,6 +775,30 @@ def prep_stems(
     except Exception as exc:
         console.print(f"[bold red]Error preparing stems:[/bold red] {exc}")
         raise typer.Exit(code=1)
+
+    yt_results: dict[str, YouTubeUploadResult] = {}
+    if upload_youtube and not skip_mp4:
+        mp4_targets = {
+            a.part.lower(): a.youtube_mp4
+            for a in manifest.assets
+            if a.youtube_mp4 and a.part.lower() in {"lead", "rhythm", "guitar", "bass"}
+        }
+        if mp4_targets:
+            try:
+                uploader = YouTubeStemUploader(
+                    client_secrets_path=youtube_client_secrets,
+                    token_cache_path=youtube_token_cache,
+                )
+                yt_results = upload_stem_mp4s_for_dir(
+                    stems_dir,
+                    mp4_targets,
+                    uploader=uploader,
+                    privacy_status="unlisted",
+                    force=force_upload,
+                )
+            except Exception as exc:
+                console.print(f"[bold red]Error uploading stem MP4s to YouTube:[/bold red] {exc}")
+                raise typer.Exit(code=1)
 
     console.print(
         Panel(
@@ -763,15 +814,17 @@ def prep_stems(
     table.add_column("Part", style="bold cyan")
     table.add_column("Dur (s)", justify="right")
     table.add_column("Anchored?")
-    table.add_column("YouTube MP4", style="green")
+    table.add_column("YouTube MP4 / URL", style="green")
     table.add_column("Solo WAV (for audit/refine)", style="dim")
 
     for a in manifest.assets:
+        up = yt_results.get(a.part.lower())
+        yt_cell = f"{up.url} ({'cached' if up.cached else 'uploaded'})" if up else (a.youtube_mp4 or "-")
         table.add_row(
             a.part,
             f"{a.duration_sec:.1f}",
             "yes" if a.drum_anchored else "no",
-            a.youtube_mp4 or "-",
+            yt_cell,
             a.solo_wav or "-",
         )
     console.print(table)
@@ -885,6 +938,156 @@ def separate_stems(
         for a in res.manifest.assets:
             tbl.add_row(a.part, f"{a.duration_sec:.1f}", "yes" if a.drum_anchored else "no", a.solo_wav or "-")
         console.print(tbl)
+
+
+@app.command("upload-youtube")
+def upload_youtube_cmd(
+    stems_dir: Optional[Path] = typer.Option(
+        None,
+        "--stems-dir",
+        "-d",
+        file_okay=False,
+        help="Song Moises stems directory containing prepared/youtube/*.mp4 files.",
+    ),
+    mp4_file: Optional[Path] = typer.Option(
+        None,
+        "--mp4",
+        exists=True,
+        readable=True,
+        dir_okay=False,
+        help="Single .mp4 stem video file to upload directly.",
+    ),
+    parts: Optional[str] = typer.Option(
+        None,
+        "--parts",
+        "-p",
+        help="Comma-separated stem parts to upload from --stems-dir (e.g. 'lead,rhythm').",
+    ),
+    title: Optional[str] = typer.Option(
+        None,
+        "--title",
+        help="Explicit YouTube video title when uploading a single --mp4 file.",
+    ),
+    privacy: str = typer.Option(
+        "unlisted",
+        "--privacy",
+        help="YouTube privacy status ('unlisted' or 'private'; 'public' is blocked for stem mixes).",
+    ),
+    auth_only: bool = typer.Option(
+        False,
+        "--auth-only",
+        help="Run one-time browser OAuth 2.0 consent flow and save refresh token without uploading.",
+    ),
+    client_secrets: Optional[Path] = typer.Option(
+        None,
+        "--client-secrets",
+        "--youtube-client-secrets",
+        envvar="YOUTUBE_CLIENT_SECRETS",
+        help="Google Cloud Desktop OAuth 2.0 client_secret.json path.",
+    ),
+    token_cache: Path = typer.Option(
+        Path(".cache") / "youtube_oauth_token.json",
+        "--token-cache",
+        "--youtube-token-cache",
+        envvar="YOUTUBE_TOKEN_CACHE",
+        help="Cached YouTube OAuth token JSON path.",
+    ),
+    interactive_auth: bool = typer.Option(
+        False,
+        "--interactive-auth/--no-interactive-auth",
+        help="Launch browser OAuth consent automatically if no token cache exists yet.",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Force upload even if an identical MP4 SHA-256 is already recorded in stems_manifest.json.",
+    ),
+) -> None:
+    """Authorize YouTube Data API v3 or upload prepared stem .mp4s as Unlisted (`selfDeclaredMadeForKids=False`)."""
+    if auth_only:
+        try:
+            cid, csec = load_youtube_client_credentials(client_secrets)
+            tok = authorize_youtube_loopback(
+                client_id=cid,
+                client_secret=csec,
+                token_cache_path=token_cache,
+            )
+        except Exception as exc:
+            console.print(f"[bold red]YouTube OAuth setup failed:[/bold red] {exc}")
+            raise typer.Exit(code=1)
+        has_refresh = bool(str(tok.get("refresh_token") or "").strip())
+        console.print(
+            Panel(
+                f"Saved YouTube OAuth token cache: [bold green]{token_cache}[/bold green]\n"
+                f"Refresh token stored: [cyan]{'yes' if has_refresh else 'no'}[/cyan] | "
+                f"Scope: [cyan]{tok.get('scope', '')}[/cyan]",
+                title="YouTube OAuth 2.0 Ready",
+                expand=False,
+            )
+        )
+        return
+
+    if mp4_file is None and stems_dir is None:
+        console.print("[bold red]Error:[/bold red] Provide --stems-dir <dir>, --mp4 <file.mp4>, or --auth-only.")
+        raise typer.Exit(code=1)
+
+    uploader = YouTubeStemUploader(
+        client_secrets_path=client_secrets,
+        token_cache_path=token_cache,
+        interactive_auth=interactive_auth,
+    )
+
+    try:
+        if mp4_file is not None:
+            part_guess = _classify_part_name(mp4_file.stem) or "stem"
+            single_res = uploader.upload_mp4(
+                mp4_file,
+                part=part_guess,
+                title=title,
+                privacy_status=privacy,
+            )
+            results = {single_res.part: single_res}
+        else:
+            assert stems_dir is not None
+            _, _, mp4_map = _discover_stem_wav_assets(stems_dir, auto_prep_if_missing=False)
+            yt_dir = stems_dir / "prepared" / "youtube"
+            if yt_dir.is_dir():
+                for cand_mp4 in sorted(yt_dir.glob("*.mp4")):
+                    ml = cand_mp4.stem.lower()
+                    for pk in ("lead", "rhythm", "guitar", "bass"):
+                        if pk in ml and pk not in mp4_map:
+                            mp4_map[pk] = cand_mp4
+                            break
+            if parts:
+                wanted = {p.strip().lower() for p in parts.split(",") if p.strip()}
+                mp4_map = {k: v for k, v in mp4_map.items() if k in wanted}
+            if not mp4_map:
+                console.print(f"[bold red]Error:[/bold red] No prepared .mp4 stem videos found in {stems_dir}.")
+                raise typer.Exit(code=1)
+            results = upload_stem_mp4s_for_dir(
+                stems_dir,
+                mp4_map,
+                uploader=uploader,
+                privacy_status=privacy,
+                force=force,
+            )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[bold red]YouTube upload failed:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    tbl = Table(title="YouTube Unlisted Stem Uploads")
+    tbl.add_column("Part", style="bold cyan")
+    tbl.add_column("Status")
+    tbl.add_column("Privacy")
+    tbl.add_column("Video ID", style="magenta")
+    tbl.add_column("YouTube URL", style="bold green")
+    tbl.add_column("Title")
+    for pk, r in results.items():
+        st_lbl = "[dim]cached (0 quota)[/dim]" if r.cached else "[bold green]uploaded[/bold green]"
+        tbl.add_row(pk.upper(), st_lbl, r.privacy_status, r.video_id, r.url, r.title)
+    console.print(tbl)
 
 
 @app.command()
@@ -1282,6 +1485,29 @@ def triage(
         "--mp4/--no-mp4",
         help="Encode YouTube-ready .mp4 files ONLY for stems that triage recommends spending a credit on.",
     ),
+    upload_youtube: bool = typer.Option(
+        False,
+        "--upload-youtube/--no-upload-youtube",
+        envvar="YOUTUBE_AUTO_UPLOAD",
+        help="Automatically upload recommended stem .mp4s to YouTube as Unlisted (`selfDeclaredMadeForKids=False`).",
+    ),
+    youtube_client_secrets: Optional[Path] = typer.Option(
+        None,
+        "--youtube-client-secrets",
+        envvar="YOUTUBE_CLIENT_SECRETS",
+        help="Google Cloud Desktop OAuth 2.0 client_secret.json path.",
+    ),
+    youtube_token_cache: Optional[Path] = typer.Option(
+        None,
+        "--youtube-token-cache",
+        envvar="YOUTUBE_TOKEN_CACHE",
+        help="Cached YouTube OAuth token JSON path (default: .cache/youtube_oauth_token.json).",
+    ),
+    force_upload: bool = typer.Option(
+        False,
+        "--force-upload",
+        help="Force YouTube upload even if an identical MP4 SHA-256 was already uploaded.",
+    ),
     auto_cleanup: bool = typer.Option(
         True,
         "--cleanup/--no-cleanup",
@@ -1597,6 +1823,24 @@ def triage(
         if notes_c:
             cleanup_summary = "Auto-cleanup: " + " | ".join(notes_c)
 
+    yt_uploaded: dict[str, YouTubeUploadResult] = {}
+    if upload_youtube and built_mp4s:
+        try:
+            uploader = YouTubeStemUploader(
+                client_secrets_path=youtube_client_secrets,
+                token_cache_path=youtube_token_cache,
+            )
+            yt_uploaded = upload_stem_mp4s_for_dir(
+                stems_dir,
+                built_mp4s,
+                uploader=uploader,
+                privacy_status="unlisted",
+                force=force_upload,
+            )
+        except Exception as exc:
+            console.print(f"[bold red]Error uploading recommended MP4s to YouTube:[/bold red] {exc}")
+            raise typer.Exit(code=1)
+
     tbl = Table(title="0-Credit Local Moises Cleanup & Songsterr Credit Triage", show_lines=False)
     tbl.add_column("Part", style="bold cyan")
     tbl.add_column("Raw Master", justify="right")
@@ -1654,7 +1898,15 @@ def triage(
     if refine_summaries:
         panel_lines.append("Local solo-WAV refine: " + " | ".join(refine_summaries))
     for part_k, mp4_p in built_mp4s.items():
-        panel_lines.append(f"Ready to upload ({part_k.upper()}): [yellow]{mp4_p}[/yellow]")
+        up_res = yt_uploaded.get(part_k)
+        if up_res is not None:
+            mode_tag = "cached" if up_res.cached else "uploaded"
+            panel_lines.append(
+                f"YouTube {up_res.privacy_status} ({part_k.upper()}, {mode_tag}): "
+                f"[bold green]{up_res.url}[/bold green] ([dim]{mp4_p}[/dim])"
+            )
+        else:
+            panel_lines.append(f"Ready to upload ({part_k.upper()}): [yellow]{mp4_p}[/yellow]")
     if cleanup_summary:
         panel_lines.append(f"[dim]{cleanup_summary}[/dim]")
 
@@ -2700,6 +2952,24 @@ def assemble(
             notes_c.append(f"pruned {crep.removed_files} redundant file(s) ({crep.reclaimed_mb:.1f} MB reclaimed)")
         if notes_c:
             cleanup_summary = "Auto-cleanup: " + " | ".join(notes_c)
+
+    yt_uploaded: dict[str, YouTubeUploadResult] = {}
+    if upload_youtube and built_mp4s:
+        try:
+            uploader = YouTubeStemUploader(
+                client_secrets_path=youtube_client_secrets,
+                token_cache_path=youtube_token_cache,
+            )
+            yt_uploaded = upload_stem_mp4s_for_dir(
+                stems_dir,
+                built_mp4s,
+                uploader=uploader,
+                privacy_status="unlisted",
+                force=force_upload,
+            )
+        except Exception as exc:
+            console.print(f"[bold red]Error uploading recommended MP4s to YouTube:[/bold red] {exc}")
+            raise typer.Exit(code=1)
 
     asm_def_color = "bold green" if asm_defects_after == 0 else "bold yellow"
     details = [

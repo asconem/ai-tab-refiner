@@ -6472,6 +6472,229 @@ class TestMoisesStemPrepAndMerge:
         assert cli_res.exit_code == 0
         assert "Automated Stem Separation Complete" in cli_res.stdout
 
+    def test_youtube_resumable_unlisted_upload_oauth_and_idempotency(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+        import urllib.parse
+        import urllib.request
+        from typing import Any, Mapping
+        from typer.testing import CliRunner
+        from ai_tab_refiner import stems as stems_mod
+        from ai_tab_refiner.cli import app
+        from ai_tab_refiner.stems import (
+            PrepStemsManifest,
+            YouTubeStemUploader,
+            authorize_youtube_loopback,
+            cleanup_moises_stems_dir,
+            prep_moises_stems,
+            resolve_youtube_access_token,
+            sanitize_youtube_title,
+            upload_stem_mp4s_for_dir,
+        )
+
+        monkeypatch.delenv("YOUTUBE_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("YOUTUBE_REFRESH_TOKEN", raising=False)
+        monkeypatch.delenv("YOUTUBE_CLIENT_ID", raising=False)
+        monkeypatch.delenv("YOUTUBE_CLIENT_SECRET", raising=False)
+        monkeypatch.delenv("YOUTUBE_CLIENT_SECRETS", raising=False)
+        monkeypatch.delenv("YOUTUBE_TOKEN_CACHE", raising=False)
+
+        # 1. Title sanitizer removes `+`, `<`, `>` and enforces <= 100 chars
+        dirty_title = "  iron-maiden <The Trooper> + LEAD+drums   " + ("x" * 120)
+        clean_t = sanitize_youtube_title(dirty_title)
+        assert "+" not in clean_t
+        assert "<" not in clean_t and ">" not in clean_t
+        assert len(clean_t) <= 100
+        assert clean_t.startswith("iron-maiden The Trooper LEAD drums")
+
+        # 2. OAuth 2.0 loopback PKCE flow + expired token refresh persistence
+        client_json = tmp_path / "client_secret.json"
+        client_json.write_text(
+            json.dumps({"installed": {"client_id": "cid-123", "client_secret": "csec-456"}}),
+            encoding="utf-8",
+        )
+        tok_cache = tmp_path / "youtube_oauth_token.json"
+
+        oauth_calls: list[tuple[str, str, dict[str, str]]] = []
+
+        def mock_oauth_http(
+            method: str, url: str, headers: Mapping[str, str], body: bytes | None
+        ) -> tuple[int, dict[str, str], bytes]:
+            form = dict(urllib.parse.parse_qsl((body or b"").decode("utf-8")))
+            oauth_calls.append((method, url, form))
+            if form.get("grant_type") == "authorization_code":
+                assert form["client_id"] == "cid-123"
+                assert form["client_secret"] == "csec-456"
+                assert form["code"] == "auth-code-xyz"
+                assert len(form.get("code_verifier", "")) >= 32
+                payload = {
+                    "access_token": "loopback-access-1",
+                    "refresh_token": "refresh-tok-1",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+                return 200, {"content-type": "application/json"}, json.dumps(payload).encode("utf-8")
+            if form.get("grant_type") == "refresh_token":
+                assert form["refresh_token"] == "refresh-tok-1"
+                payload = {
+                    "access_token": "refreshed-access-2",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+                return 200, {"content-type": "application/json"}, json.dumps(payload).encode("utf-8")
+            return 400, {}, b"unexpected grant"
+
+        def simulate_browser_consent(consent_url: str) -> None:
+            parsed = urllib.parse.urlparse(consent_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            redirect_uri = qs["redirect_uri"][0]
+            state = qs["state"][0]
+            assert qs["code_challenge_method"][0] == "S256"
+
+            def _hit_callback() -> None:
+                cb_url = f"{redirect_uri}?code=auth-code-xyz&state={urllib.parse.quote(state)}"
+                with urllib.request.urlopen(cb_url, timeout=5) as resp:
+                    assert resp.status == 200
+
+            t = threading.Thread(target=_hit_callback, daemon=True)
+            t.start()
+
+        tok_res = authorize_youtube_loopback(
+            client_id="cid-123",
+            client_secret="csec-456",
+            token_cache_path=tok_cache,
+            open_browser_fn=simulate_browser_consent,
+            http_fn=mock_oauth_http,
+            timeout_sec=10.0,
+        )
+        assert tok_res["access_token"] == "loopback-access-1"
+        assert tok_cache.is_file()
+
+        # Force cached token expiration and verify automatic refresh_token exchange
+        expired_data = json.loads(tok_cache.read_text(encoding="utf-8"))
+        expired_data["expires_at"] = 1.0
+        tok_cache.write_text(json.dumps(expired_data), encoding="utf-8")
+        refreshed_tok = resolve_youtube_access_token(
+            client_secrets_path=client_json,
+            token_cache_path=tok_cache,
+            http_fn=mock_oauth_http,
+        )
+        assert refreshed_tok == "refreshed-access-2"
+        saved_after_refresh = json.loads(tok_cache.read_text(encoding="utf-8"))
+        assert saved_after_refresh["access_token"] == "refreshed-access-2"
+        assert saved_after_refresh["refresh_token"] == "refresh-tok-1"
+
+        # 3. Resumable YouTube upload: blocks `public`, sends COPPA `selfDeclaredMadeForKids=False`,
+        #    and recovers via `308 Resume Incomplete` byte-offset continuation on transient 503
+        song_dir = tmp_path / "moises" / "iron-maiden-the-trooper"
+        yt_dir = song_dir / "prepared" / "youtube"
+        yt_dir.mkdir(parents=True)
+        lead_mp4 = yt_dir / "iron-maiden-the-trooper-LEAD-drums.mp4"
+        mp4_payload = b"FAKE_MP4_HEADER_" + (b"A" * 240)
+        lead_mp4.write_bytes(mp4_payload)
+
+        upload_events: list[tuple[str, str, dict[str, str], bytes | None]] = []
+        put_attempts = {"count": 0}
+
+        def mock_yt_http(
+            method: str, url: str, headers: Mapping[str, str], body: bytes | None
+        ) -> tuple[int, dict[str, str], bytes]:
+            hdr_copy = {str(k): str(v) for k, v in headers.items()}
+            upload_events.append((method, url, hdr_copy, body))
+            if method == "POST" and "uploadType=resumable" in url:
+                assert hdr_copy["Authorization"] == "Bearer refreshed-access-2"
+                assert hdr_copy["X-Upload-Content-Length"] == str(len(mp4_payload))
+                assert hdr_copy["X-Upload-Content-Type"] == "video/mp4"
+                meta = json.loads((body or b"{}").decode("utf-8"))
+                assert meta["status"]["privacyStatus"] == "unlisted"
+                assert meta["status"]["selfDeclaredMadeForKids"] is False
+                assert "+" not in meta["snippet"]["title"]
+                return (
+                    200,
+                    {"location": "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=sess-001"},
+                    b"",
+                )
+            if method == "PUT" and "upload_id=sess-001" in url:
+                # Status probe (`Content-Range: bytes */N`)
+                if hdr_copy.get("Content-Length") == "0" and "bytes */" in hdr_copy.get("Content-Range", ""):
+                    return 308, {"range": "bytes=0-99"}, b""
+                put_attempts["count"] += 1
+                if put_attempts["count"] == 1:
+                    assert body == mp4_payload
+                    return 503, {}, b"transient backend error"
+                # Resumed upload from byte 100
+                assert hdr_copy.get("Content-Range") == f"bytes 100-{len(mp4_payload) - 1}/{len(mp4_payload)}"
+                assert body == mp4_payload[100:]
+                return 200, {"content-type": "application/json"}, json.dumps({"id": "ytVidLead01"}).encode("utf-8")
+            return 404, {}, b"not found"
+
+        uploader = YouTubeStemUploader(
+            client_secrets_path=client_json,
+            token_cache_path=tok_cache,
+            http_fn=mock_yt_http,
+            sleep_fn=lambda _: None,
+        )
+
+        # Safety guardrail: stem mixes can NEVER be uploaded publicly
+        with pytest.raises(ValueError, match="privacy_status"):
+            uploader.upload_mp4(lead_mp4, part="lead", privacy_status="public")
+
+        # First directory upload performs 1 resumable upload and persists SHA-256 record
+        res_first = upload_stem_mp4s_for_dir(
+            song_dir,
+            {"lead": lead_mp4},
+            uploader=uploader,
+        )
+        assert res_first["lead"].video_id == "ytVidLead01"
+        assert res_first["lead"].url == "https://youtu.be/ytVidLead01"
+        assert res_first["lead"].cached is False
+        assert put_attempts["count"] == 2
+
+        # Second identical run hits SHA-256 manifest cache (0 network calls / 0 quota burned)
+        events_before_cache = len(upload_events)
+        res_cached = upload_stem_mp4s_for_dir(
+            song_dir,
+            {"lead": lead_mp4},
+            uploader=uploader,
+        )
+        assert res_cached["lead"].cached is True
+        assert res_cached["lead"].url == "https://youtu.be/ytVidLead01"
+        assert len(upload_events) == events_before_cache
+
+        # `prep_moises_stems` & `cleanup_moises_stems_dir` preserve `youtube_uploads` in stems_manifest.json
+        sr = 22050
+        t_vec = np.linspace(0.0, 0.25, int(0.25 * sr), endpoint=False)
+        tone = np.column_stack([0.2 * np.sin(2.0 * np.pi * 220.0 * t_vec)] * 2).astype(np.float32)
+        sf.write(str(song_dir / "lead.wav"), tone, sr)
+        sf.write(str(song_dir / "drums.wav"), tone * 0.5, sr)
+        prep_moises_stems(song_dir, skip_mp4=True)
+        cleanup_moises_stems_dir(song_dir, stage="post_triage")
+        reloaded_manifest = PrepStemsManifest.load_json(song_dir / "prepared" / "stems_manifest.json")
+        assert reloaded_manifest.youtube_uploads["lead"]["video_id"] == "ytVidLead01"
+
+        # 4. CLI `upload-youtube` command reuses cached upload cleanly & uploads new rhythm MP4
+        rhy_mp4 = yt_dir / "iron-maiden-the-trooper-RHYTHM-drums.mp4"
+        rhy_mp4.write_bytes(b"FAKE_RHYTHM_MP4_" + (b"B" * 120))
+
+        def mock_cli_yt_http(
+            method: str, url: str, headers: Mapping[str, str], body: bytes | None
+        ) -> tuple[int, dict[str, str], bytes]:
+            if method == "POST":
+                return 200, {"location": "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=sess-rhy"}, b""
+            if method == "PUT":
+                return 200, {"content-type": "application/json"}, json.dumps({"id": "ytVidRhy02"}).encode("utf-8")
+            return 404, {}, b""
+
+        monkeypatch.setattr(stems_mod, "_default_header_http_transport", mock_cli_yt_http)
+        monkeypatch.setenv("YOUTUBE_ACCESS_TOKEN", "cli-direct-token")
+        runner = CliRunner()
+        cli_up = runner.invoke(app, ["upload-youtube", "--stems-dir", str(song_dir)])
+        assert cli_up.exit_code == 0, cli_up.stdout
+        assert "ytVidLead01" in cli_up.stdout
+        assert "ytVidRhy02" in cli_up.stdout
+
+
 
 
 

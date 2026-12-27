@@ -13,14 +13,19 @@ already-mixed drum-anchored audio files — and produces:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import base64
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import http.server
 import importlib.util
 import json
 import mimetypes
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -30,6 +35,7 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 
 import numpy as np
 import soundfile as sf
@@ -81,6 +87,7 @@ class PrepStemsManifest:
     assets: list[PreparedStemAsset] = field(default_factory=list)
     track_tunings: list[str] = field(default_factory=list)
     separator: dict[str, Any] | None = None
+    youtube_uploads: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         payload: dict[str, Any] = {
@@ -94,6 +101,8 @@ class PrepStemsManifest:
             payload["track_tunings"] = list(self.track_tunings)
         if self.separator:
             payload["separator"] = dict(self.separator)
+        if self.youtube_uploads:
+            payload["youtube_uploads"] = dict(self.youtube_uploads)
         return payload
 
     @classmethod
@@ -112,6 +121,11 @@ class PrepStemsManifest:
         ]
         tunings = [str(x).strip() for x in raw.get("track_tunings", []) if str(x).strip()]
         sep = raw.get("separator") if isinstance(raw.get("separator"), dict) else None
+        yt_up = (
+            {str(k): dict(v) for k, v in raw["youtube_uploads"].items() if isinstance(v, dict)}
+            if isinstance(raw.get("youtube_uploads"), dict)
+            else {}
+        )
         return cls(
             input_dir=str(raw.get("input_dir", "")),
             output_dir=str(raw.get("output_dir", "")),
@@ -120,6 +134,7 @@ class PrepStemsManifest:
             assets=assets,
             track_tunings=tunings,
             separator=sep,
+            youtube_uploads=yt_up,
         )
 
     def save_json(self, path: str | Path) -> Path:
@@ -388,6 +403,7 @@ def prep_moises_stems(
 
     existing_tunings: list[str] = []
     existing_separator: dict[str, Any] | None = None
+    existing_yt_uploads: dict[str, dict[str, Any]] = {}
     manifest_file = out_dir / "stems_manifest.json"
     if manifest_file.is_file():
         try:
@@ -396,6 +412,10 @@ def prep_moises_stems(
                 existing_tunings = [str(x).strip() for x in old_m["track_tunings"] if str(x).strip()]
             if isinstance(old_m.get("separator"), dict):
                 existing_separator = dict(old_m["separator"])
+            if isinstance(old_m.get("youtube_uploads"), dict):
+                existing_yt_uploads = {
+                    str(k): dict(v) for k, v in old_m["youtube_uploads"].items() if isinstance(v, dict)
+                }
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -406,6 +426,7 @@ def prep_moises_stems(
         drums_gain_db=drums_gain_db,
         track_tunings=existing_tunings,
         separator=existing_separator,
+        youtube_uploads=existing_yt_uploads,
     )
 
     for part, src_path in sorted(part_files.items()):
@@ -1443,3 +1464,610 @@ def create_stem_separator(
     raise ValueError(
         f"Unknown stem separator {provider!r}. Expected one of: 'auto', 'local', 'music-ai', 'demucs'."
     )
+
+
+# ---------------------------------------------------------------------------
+# Zero-Click Unlisted YouTube Upload (YouTube Data API v3 Resumable + OAuth 2.0)
+# ---------------------------------------------------------------------------
+
+YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+YOUTUBE_RESUMABLE_UPLOAD_URL = (
+    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
+)
+ALLOWED_YOUTUBE_STEM_PRIVACY = {"unlisted", "private"}
+
+HttpHeaderTransportFn = Callable[
+    [str, str, Mapping[str, str], bytes | None],
+    tuple[int, dict[str, str], bytes],
+]
+
+
+def _default_header_http_transport(
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes | None,
+) -> tuple[int, dict[str, str], bytes]:
+    """Execute an HTTPS request returning `(status_code, lowercased_headers, body_bytes)`."""
+    req_headers = {"User-Agent": "ai-tab-refiner/0.1 (+https://github.com/asconem/ai-tab-refiner)"}
+    req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            return int(resp.getcode() or 200), resp_headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        err_headers = {str(k).lower(): str(v) for k, v in exc.headers.items()} if exc.headers else {}
+        return int(exc.code), err_headers, exc.read()
+
+
+def compute_file_sha256(path: str | Path) -> str:
+    """Compute the SHA-256 hex digest of a file in streaming 64 KiB chunks."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sanitize_youtube_title(raw_title: str, *, fallback: str = "Stem Mix drums") -> str:
+    """Sanitize a video title for YouTube Data API v3 (`<= 100` chars, no `+`, `<`, or `>`)."""
+    cleaned = raw_title.replace("+", " ").replace("<", "").replace(">", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:100].rstrip()
+
+
+def load_youtube_client_credentials(
+    client_secrets_path: str | Path | None = None,
+    *,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+) -> tuple[str, str]:
+    """Resolve Google OAuth 2.0 `(client_id, client_secret)` from args, env, or `client_secret*.json`."""
+    eff_id = (client_id or os.environ.get("YOUTUBE_CLIENT_ID") or "").strip()
+    eff_secret = (client_secret or os.environ.get("YOUTUBE_CLIENT_SECRET") or "").strip()
+    if eff_id and eff_secret:
+        return eff_id, eff_secret
+
+    candidates: list[Path] = []
+    explicit = client_secrets_path or os.environ.get("YOUTUBE_CLIENT_SECRETS")
+    if explicit:
+        candidates.append(Path(explicit))
+    else:
+        for default_rel in (
+            Path(".cache") / "youtube_client_secret.json",
+            Path(".cache") / "youtube_oauth_client.json",
+            Path("youtube_client_secret.json"),
+        ):
+            candidates.append(default_rel)
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        raw = json.loads(cand.read_text(encoding="utf-8"))
+        section = raw.get("installed") or raw.get("web") or raw
+        if isinstance(section, dict):
+            cid = str(section.get("client_id") or "").strip()
+            csec = str(section.get("client_secret") or "").strip()
+            if cid and csec:
+                return cid, csec
+
+    if explicit:
+        raise FileNotFoundError(f"YouTube OAuth client secrets file not found or invalid: {explicit}")
+    raise ValueError(
+        "YouTube OAuth client credentials not configured. Provide a Google Cloud Desktop OAuth "
+        "JSON via `--youtube-client-secrets` (or `YOUTUBE_CLIENT_SECRETS` / `.cache/youtube_client_secret.json`) "
+        "or set `YOUTUBE_CLIENT_ID` and `YOUTUBE_CLIENT_SECRET`."
+    )
+
+
+def _pkce_pair() -> tuple[str, str]:
+    """Generate RFC 7636 PKCE `(code_verifier, s256_code_challenge)`."""
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+    challenge_digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(challenge_digest).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def authorize_youtube_loopback(
+    *,
+    client_id: str,
+    client_secret: str,
+    token_cache_path: str | Path = Path(".cache") / "youtube_oauth_token.json",
+    scope: str = YOUTUBE_UPLOAD_SCOPE,
+    auth_url: str = GOOGLE_OAUTH_AUTH_URL,
+    token_url: str = GOOGLE_OAUTH_TOKEN_URL,
+    open_browser_fn: Callable[[str], Any] | None = None,
+    http_fn: HttpHeaderTransportFn | None = None,
+    timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Run one-time Installed-App Loopback OAuth 2.0 PKCE flow and cache the refresh token."""
+    transport = http_fn or _default_header_http_transport
+    browser_opener = open_browser_fn or webbrowser.open
+    verifier, challenge = _pkce_pair()
+    expected_state = secrets.token_urlsafe(16)
+    captured: dict[str, str] = {}
+
+    class _CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "error" in qs:
+                captured["error"] = qs["error"][0]
+            if "code" in qs:
+                captured["code"] = qs["code"][0]
+            if "state" in qs:
+                captured["state"] = qs["state"][0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            msg = (
+                "<html><body><h2>ai-tab-refiner YouTube authorization complete.</h2>"
+                "<p>You may close this tab and return to the app.</p></body></html>"
+            )
+            self.wfile.write(msg.encode("utf-8"))
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    server.timeout = 1.0
+    try:
+        port = server.server_address[1]
+        redirect_uri = f"http://127.0.0.1:{port}"
+        params = {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": scope,
+            "access_type": "offline",
+            "prompt": "consent",
+            "state": expected_state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        consent_url = f"{auth_url}?{urllib.parse.urlencode(params)}"
+        browser_opener(consent_url)
+
+        deadline = time.monotonic() + timeout_sec
+        while not captured and time.monotonic() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+
+    if "error" in captured:
+        raise RuntimeError(f"Google OAuth authorization declined or failed: {captured['error']}")
+    code = captured.get("code")
+    if not code:
+        raise TimeoutError(f"Timed out after {timeout_sec:.0f}s waiting for Google OAuth callback.")
+    if captured.get("state") != expected_state:
+        raise RuntimeError("Google OAuth callback state mismatch (possible CSRF).")
+
+    form = urllib.parse.urlencode(
+        {
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+            "code_verifier": verifier,
+        }
+    ).encode("utf-8")
+    status, _, resp_bytes = transport(
+        "POST",
+        token_url,
+        {"Content-Type": "application/x-www-form-urlencoded"},
+        form,
+    )
+    if status < 200 or status >= 300:
+        detail = resp_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Google OAuth token exchange failed ({status}): {detail}")
+
+    tok = json.loads(resp_bytes.decode("utf-8"))
+    now = time.time()
+    token_payload = {
+        "access_token": str(tok["access_token"]),
+        "refresh_token": str(tok.get("refresh_token") or ""),
+        "token_type": str(tok.get("token_type") or "Bearer"),
+        "scope": str(tok.get("scope") or scope),
+        "expires_at": now + float(tok.get("expires_in", 3600)),
+    }
+    cache_p = Path(token_cache_path)
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    cache_p.write_text(json.dumps(token_payload, indent=2), encoding="utf-8")
+    return token_payload
+
+
+def resolve_youtube_access_token(
+    *,
+    access_token: str | None = None,
+    refresh_token: str | None = None,
+    client_secrets_path: str | Path | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    token_cache_path: str | Path | None = None,
+    interactive: bool = False,
+    token_url: str = GOOGLE_OAUTH_TOKEN_URL,
+    open_browser_fn: Callable[[str], Any] | None = None,
+    http_fn: HttpHeaderTransportFn | None = None,
+) -> str:
+    """Resolve a valid YouTube Data API v3 Bearer `access_token` via cache, refresh, or OAuth loopback."""
+    direct_access = (access_token or os.environ.get("YOUTUBE_ACCESS_TOKEN") or "").strip()
+    if direct_access:
+        return direct_access
+
+    transport = http_fn or _default_header_http_transport
+    cache_p = Path(
+        token_cache_path
+        or os.environ.get("YOUTUBE_TOKEN_CACHE")
+        or (Path(".cache") / "youtube_oauth_token.json")
+    )
+    cached: dict[str, Any] = {}
+    if cache_p.is_file():
+        try:
+            loaded = json.loads(cache_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cached = loaded
+        except (OSError, json.JSONDecodeError):
+            cached = {}
+
+    now = time.time()
+    cached_access = str(cached.get("access_token") or "").strip()
+    expires_at = float(cached.get("expires_at") or 0.0)
+    if cached_access and expires_at > now + 60.0:
+        return cached_access
+
+    eff_refresh = (
+        refresh_token
+        or os.environ.get("YOUTUBE_REFRESH_TOKEN")
+        or str(cached.get("refresh_token") or "")
+    ).strip()
+
+    if eff_refresh:
+        cid, csec = load_youtube_client_credentials(
+            client_secrets_path, client_id=client_id, client_secret=client_secret
+        )
+        form = urllib.parse.urlencode(
+            {
+                "client_id": cid,
+                "client_secret": csec,
+                "refresh_token": eff_refresh,
+                "grant_type": "refresh_token",
+            }
+        ).encode("utf-8")
+        status, _, resp_bytes = transport(
+            "POST",
+            token_url,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+            form,
+        )
+        if status < 200 or status >= 300:
+            detail = resp_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Google OAuth token refresh failed ({status}): {detail}")
+        refreshed = json.loads(resp_bytes.decode("utf-8"))
+        new_access = str(refreshed.get("access_token") or "").strip()
+        if not new_access:
+            raise RuntimeError(f"Google OAuth refresh response missing access_token: {refreshed!r}")
+        updated = dict(cached)
+        updated["access_token"] = new_access
+        updated["refresh_token"] = str(refreshed.get("refresh_token") or eff_refresh)
+        updated["token_type"] = str(refreshed.get("token_type") or "Bearer")
+        updated["expires_at"] = time.time() + float(refreshed.get("expires_in", 3600))
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        cache_p.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+        return new_access
+
+    if interactive:
+        cid, csec = load_youtube_client_credentials(
+            client_secrets_path, client_id=client_id, client_secret=client_secret
+        )
+        tok = authorize_youtube_loopback(
+            client_id=cid,
+            client_secret=csec,
+            token_cache_path=cache_p,
+            token_url=token_url,
+            open_browser_fn=open_browser_fn,
+            http_fn=transport,
+        )
+        return str(tok["access_token"])
+
+    raise ValueError(
+        f"No cached YouTube OAuth token found at {cache_p}. Run one-time authorization via "
+        "`ai-tab-refiner upload-youtube --auth-only --client-secrets <client_secret.json>` "
+        "(or set `YOUTUBE_REFRESH_TOKEN` / `YOUTUBE_ACCESS_TOKEN`)."
+    )
+
+
+@dataclass(frozen=True)
+class YouTubeUploadResult:
+    """Outcome of uploading a prepared stem `.mp4` to YouTube as Unlisted."""
+
+    part: str
+    video_id: str
+    url: str
+    title: str
+    privacy_status: str
+    mp4_path: str
+    mp4_sha256: str
+    cached: bool = False
+
+    def to_manifest_record(self) -> dict[str, Any]:
+        return {
+            "part": self.part,
+            "video_id": self.video_id,
+            "url": self.url,
+            "title": self.title,
+            "privacy_status": self.privacy_status,
+            "mp4_sha256": self.mp4_sha256,
+            "uploaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+
+class YouTubeStemUploader:
+    """Zero-dependency YouTube Data API v3 Resumable Uploader for Unlisted stem `.mp4` videos."""
+
+    def __init__(
+        self,
+        *,
+        access_token: str | None = None,
+        refresh_token: str | None = None,
+        client_secrets_path: str | Path | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        token_cache_path: str | Path | None = None,
+        interactive_auth: bool = False,
+        upload_url: str = YOUTUBE_RESUMABLE_UPLOAD_URL,
+        category_id: str = "10",
+        max_retries: int = 2,
+        retry_delay_sec: float = 1.0,
+        http_fn: HttpHeaderTransportFn | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._access_token = access_token
+        self._refresh_token = refresh_token
+        self._client_secrets_path = client_secrets_path
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._token_cache_path = token_cache_path
+        self._interactive_auth = interactive_auth
+        self.upload_url = upload_url
+        self.category_id = category_id
+        self.max_retries = max_retries
+        self.retry_delay_sec = retry_delay_sec
+        self._http_fn: HttpHeaderTransportFn = http_fn or _default_header_http_transport
+        self._sleep_fn = sleep_fn
+
+    def _bearer_token(self) -> str:
+        return resolve_youtube_access_token(
+            access_token=self._access_token,
+            refresh_token=self._refresh_token,
+            client_secrets_path=self._client_secrets_path,
+            client_id=self._client_id,
+            client_secret=self._client_secret,
+            token_cache_path=self._token_cache_path,
+            interactive=self._interactive_auth,
+            http_fn=self._http_fn,
+        )
+
+    def upload_mp4(
+        self,
+        mp4_path: str | Path,
+        *,
+        part: str = "stem",
+        title: str | None = None,
+        description: str | None = None,
+        privacy_status: str = "unlisted",
+    ) -> YouTubeUploadResult:
+        """Upload `mp4_path` to YouTube via Resumable Upload (`unlisted`, `selfDeclaredMadeForKids=False`)."""
+        src = Path(mp4_path).resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"YouTube MP4 file not found: {src}")
+
+        norm_privacy = privacy_status.strip().lower()
+        if norm_privacy not in ALLOWED_YOUTUBE_STEM_PRIVACY:
+            raise ValueError(
+                f"Refusing to upload stem mix with privacy_status={privacy_status!r}; "
+                f"only {sorted(ALLOWED_YOUTUBE_STEM_PRIVACY)} are permitted."
+            )
+
+        mp4_bytes = src.read_bytes()
+        total_size = len(mp4_bytes)
+        if total_size == 0:
+            raise ValueError(f"Refusing to upload empty 0-byte MP4 file: {src}")
+        mp4_sha = hashlib.sha256(mp4_bytes).hexdigest()
+
+        raw_title = title if title is not None else src.stem.replace("-", " ")
+        clean_title = sanitize_youtube_title(raw_title, fallback=f"{part.upper()} drums")
+        clean_desc = (
+            description
+            if description is not None
+            else "Isolated drum-anchored stem mix prepared by ai-tab-refiner for Songsterr AI transcription."
+        )
+
+        token = self._bearer_token()
+        meta_payload = {
+            "snippet": {
+                "title": clean_title,
+                "description": clean_desc,
+                "categoryId": self.category_id,
+            },
+            "status": {
+                "privacyStatus": norm_privacy,
+                "selfDeclaredMadeForKids": False,
+            },
+        }
+        init_headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Accept": "application/json",
+            "X-Upload-Content-Length": str(total_size),
+            "X-Upload-Content-Type": "video/mp4",
+        }
+        init_status, init_resp_headers, init_body = self._http_fn(
+            "POST",
+            self.upload_url,
+            init_headers,
+            json.dumps(meta_payload).encode("utf-8"),
+        )
+        if init_status < 200 or init_status >= 300:
+            detail = init_body.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"YouTube resumable upload init failed ({init_status}): {detail}")
+
+        session_url = (init_resp_headers.get("location") or "").strip()
+        if not session_url:
+            raise RuntimeError("YouTube resumable upload init succeeded without a `Location` session URI header.")
+
+        offset = 0
+        attempt = 0
+        put_body = b""
+        put_status = 0
+        while True:
+            chunk = mp4_bytes[offset:]
+            put_headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "video/mp4",
+                "Content-Length": str(len(chunk)),
+                "Accept": "application/json",
+            }
+            if offset > 0:
+                put_headers["Content-Range"] = f"bytes {offset}-{total_size - 1}/{total_size}"
+            put_status, _, put_body = self._http_fn("PUT", session_url, put_headers, chunk)
+            if 200 <= put_status < 300:
+                break
+            if put_status in {308, 500, 502, 503, 504} and attempt < self.max_retries:
+                attempt += 1
+                self._sleep_fn(self.retry_delay_sec)
+                probe_headers = {
+                    "Authorization": f"Bearer {token}",
+                    "Content-Length": "0",
+                    "Content-Range": f"bytes */{total_size}",
+                }
+                pr_status, pr_resp_headers, pr_body = self._http_fn("PUT", session_url, probe_headers, b"")
+                if 200 <= pr_status < 300:
+                    put_status = pr_status
+                    put_body = pr_body
+                    break
+                if pr_status == 308:
+                    rng = pr_resp_headers.get("range") or ""
+                    m_rng = re.search(r"bytes=\d+-(\d+)", rng)
+                    offset = (int(m_rng.group(1)) + 1) if m_rng else 0
+                    continue
+                offset = 0
+                continue
+
+            detail = put_body.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"YouTube resumable MP4 upload failed ({put_status}): {detail}")
+
+        resp_json = json.loads(put_body.decode("utf-8"))
+        video_id = str(resp_json.get("id") or "").strip()
+        if not video_id:
+            raise RuntimeError(f"YouTube upload response missing video `id`: {resp_json!r}")
+
+        return YouTubeUploadResult(
+            part=part.lower(),
+            video_id=video_id,
+            url=f"https://youtu.be/{video_id}",
+            title=clean_title,
+            privacy_status=norm_privacy,
+            mp4_path=str(src),
+            mp4_sha256=mp4_sha,
+            cached=False,
+        )
+
+
+def upload_stem_mp4s_for_dir(
+    stems_dir: str | Path,
+    mp4_by_part: Mapping[str, str | Path],
+    *,
+    uploader: YouTubeStemUploader,
+    privacy_status: str = "unlisted",
+    force: bool = False,
+) -> dict[str, YouTubeUploadResult]:
+    """Idempotently upload stem `.mp4`s for `stems_dir` and persist URLs in `stems_manifest.json`."""
+    root = Path(stems_dir).resolve()
+    manifest_p = root / "prepared" / "stems_manifest.json"
+    manifest: PrepStemsManifest | None = None
+    raw_manifest: dict[str, Any] = {}
+    if manifest_p.is_file():
+        try:
+            manifest = PrepStemsManifest.load_json(manifest_p)
+        except Exception:
+            try:
+                raw_manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+            except Exception:
+                raw_manifest = {}
+
+    existing_uploads: dict[str, dict[str, Any]] = {}
+    if manifest is not None:
+        existing_uploads = dict(manifest.youtube_uploads)
+    elif isinstance(raw_manifest.get("youtube_uploads"), dict):
+        existing_uploads = {
+            str(k): dict(v) for k, v in raw_manifest["youtube_uploads"].items() if isinstance(v, dict)
+        }
+
+    def _persist_uploads() -> None:
+        if manifest is not None:
+            manifest.youtube_uploads = dict(existing_uploads)
+            manifest.save_json(manifest_p)
+        else:
+            manifest_p.parent.mkdir(parents=True, exist_ok=True)
+            payload = dict(raw_manifest) if raw_manifest else {
+                "input_dir": str(root),
+                "output_dir": str(root / "prepared"),
+                "drums_wav": None,
+                "drums_gain_db": -6.0,
+                "assets": [],
+            }
+            payload["youtube_uploads"] = dict(existing_uploads)
+            manifest_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    raw_slug = re.sub(r"[^a-zA-Z0-9]+", "-", root.name).strip("-").lower()
+    generic_dirs = {"moises", "stems", "in", "input", "audio", "wavs", "raw"}
+    slug_prefix = f"{raw_slug} " if raw_slug and raw_slug not in generic_dirs else ""
+
+    results: dict[str, YouTubeUploadResult] = {}
+    for part_raw, mp4_raw in mp4_by_part.items():
+        part = part_raw.strip().lower()
+        mp4_p = Path(mp4_raw).resolve()
+        if not mp4_p.is_file():
+            raise FileNotFoundError(f"Recommended stem MP4 for {part!r} does not exist: {mp4_p}")
+        sha = compute_file_sha256(mp4_p)
+        prev = existing_uploads.get(part)
+        if (
+            not force
+            and isinstance(prev, dict)
+            and prev.get("mp4_sha256") == sha
+            and str(prev.get("video_id") or "").strip()
+        ):
+            vid = str(prev["video_id"]).strip()
+            results[part] = YouTubeUploadResult(
+                part=part,
+                video_id=vid,
+                url=str(prev.get("url") or f"https://youtu.be/{vid}"),
+                title=str(prev.get("title") or f"{slug_prefix}{part.upper()} drums".strip()),
+                privacy_status=str(prev.get("privacy_status") or privacy_status),
+                mp4_path=str(mp4_p),
+                mp4_sha256=sha,
+                cached=True,
+            )
+            continue
+
+        default_title = f"{slug_prefix}{part.upper()} drums".strip()
+        res = uploader.upload_mp4(
+            mp4_p,
+            part=part,
+            title=default_title,
+            privacy_status=privacy_status,
+        )
+        results[part] = res
+        existing_uploads[part] = res.to_manifest_record()
+        _persist_uploads()
+
+    return results
