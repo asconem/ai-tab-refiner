@@ -12,13 +12,24 @@ already-mixed drum-anchored audio files — and produces:
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
+import importlib.util
 import json
+import mimetypes
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Mapping
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Mapping, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import numpy as np
 import soundfile as sf
@@ -69,9 +80,10 @@ class PrepStemsManifest:
     drums_gain_db: float
     assets: list[PreparedStemAsset] = field(default_factory=list)
     track_tunings: list[str] = field(default_factory=list)
+    separator: dict[str, Any] | None = None
 
     def to_dict(self) -> dict:
-        payload = {
+        payload: dict[str, Any] = {
             "input_dir": self.input_dir,
             "output_dir": self.output_dir,
             "drums_wav": self.drums_wav,
@@ -80,7 +92,35 @@ class PrepStemsManifest:
         }
         if self.track_tunings:
             payload["track_tunings"] = list(self.track_tunings)
+        if self.separator:
+            payload["separator"] = dict(self.separator)
         return payload
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> PrepStemsManifest:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        assets = [
+            PreparedStemAsset(
+                part=str(a.get("part", "")),
+                solo_wav=a.get("solo_wav"),
+                anchored_wav=str(a.get("anchored_wav") or ""),
+                youtube_mp4=str(a.get("youtube_mp4") or ""),
+                drum_anchored=bool(a.get("drum_anchored", False)),
+                duration_sec=float(a.get("duration_sec", 0.0)),
+            )
+            for a in raw.get("assets", [])
+        ]
+        tunings = [str(x).strip() for x in raw.get("track_tunings", []) if str(x).strip()]
+        sep = raw.get("separator") if isinstance(raw.get("separator"), dict) else None
+        return cls(
+            input_dir=str(raw.get("input_dir", "")),
+            output_dir=str(raw.get("output_dir", "")),
+            drums_wav=raw.get("drums_wav"),
+            drums_gain_db=float(raw.get("drums_gain_db", -6.0)),
+            assets=assets,
+            track_tunings=tunings,
+            separator=sep,
+        )
 
     def save_json(self, path: str | Path) -> Path:
         out = Path(path)
@@ -347,12 +387,15 @@ def prep_moises_stems(
             already_mixed = False
 
     existing_tunings: list[str] = []
+    existing_separator: dict[str, Any] | None = None
     manifest_file = out_dir / "stems_manifest.json"
     if manifest_file.is_file():
         try:
             old_m = json.loads(manifest_file.read_text(encoding="utf-8"))
             if isinstance(old_m.get("track_tunings"), list):
                 existing_tunings = [str(x).strip() for x in old_m["track_tunings"] if str(x).strip()]
+            if isinstance(old_m.get("separator"), dict):
+                existing_separator = dict(old_m["separator"])
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -362,6 +405,7 @@ def prep_moises_stems(
         drums_wav=str(detected_drums) if detected_drums is not None else None,
         drums_gain_db=drums_gain_db,
         track_tunings=existing_tunings,
+        separator=existing_separator,
     )
 
     for part, src_path in sorted(part_files.items()):
@@ -690,3 +734,712 @@ def cleanup_workspace(workspace_dir: str | Path = "workspace") -> StemsCleanupRe
         total.pruned_paths.extend(sub.pruned_paths)
 
     return total
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Automated Stem Separation (`StemSeparator`: Music.ai / Demucs / Local)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MUSIC_AI_BASE_URL = "https://api.music.ai/v1"
+DEFAULT_MUSIC_AI_WORKFLOW = "ai-tab-refiner-stems"
+
+_NON_AUDIO_SIDE_EXTENSIONS = {".json", ".txt", ".csv", ".lrc", ".srt", ".vtt", ".xml", ".mid", ".midi", ".gp"}
+
+HttpTransportFn = Callable[[str, str, Mapping[str, str], bytes | None], tuple[int, bytes]]
+
+
+def derive_song_slug(source_name: str) -> str:
+    """Derive a clean lowercase directory slug (e.g. `'iron-maiden-the-trooper'`) from a `.gp` or audio filename."""
+    stem = Path(source_name).stem
+    for sfx in _DERIVED_GP_SUFFIXES:
+        if stem.lower().endswith(sfx):
+            stem = stem[: len(stem) - len(sfx)]
+            break
+    # Strip trailing Songsterr export dates like `-12-14-2026` or `(1)`
+    stem = re.sub(r"[\s_-]*\(\d+\)\s*$", "", stem)
+    stem = re.sub(r"-\d{1,2}-\d{1,2}-\d{4}$", "", stem)
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", stem).strip("-").lower()
+    return slug or "song-stems"
+
+
+def normalize_separated_part_name(raw_key: str) -> str:
+    """Map Music.ai / Moises / Demucs output port names onto canonical `ai-tab-refiner` stem names.
+
+    Examples:
+    - `'solo_guitars'` / `'electric_lead'` / `'guitar_solo'` -> `'lead'`
+    - `'rhythm_guitars'` / `'acoustic_guitar'` / `'clean_guitar'` -> `'rhythm'`
+    - `'guitars'` / `'all_guitars'` -> `'guitar'`
+    - `'bass_guitar'` -> `'bass'`, `'drum_kit'` -> `'drums'`
+    """
+    cleaned = re.sub(r"[_\-+./]+", " ", raw_key.strip().lower())
+    if re.search(r"\b(lead|solo)\b", cleaned) and not re.search(r"\bvocal|\bvoice|\bvox", cleaned):
+        return "lead"
+    if re.search(r"\b(rhythm|rhy|acoustic|clean\s+guitar)\b", cleaned):
+        return "rhythm"
+    if re.search(r"\bdrums?\b|\bperc|\bdrum\s*kit\b", cleaned):
+        return "drums"
+    if re.search(r"\bbass\b", cleaned):
+        return "bass"
+    if re.search(r"\bguitars?\b|\bgtrs?\b", cleaned):
+        return "guitar"
+    if re.search(r"\bvocal|\bvoice\b|\bvox\b|\bsinger\b", cleaned):
+        return "vocals"
+    if re.search(r"\bpiano\b|\bkeys?\b|\bkeyboard|\bsynth\b|\borgan\b|\bstrings\b|\bwind\b|\bbrass\b", cleaned):
+        return "keys"
+    if re.search(r"\bother\b|\baccompaniment\b|\brest\b", cleaned):
+        return "other"
+    return _classify_part_name(raw_key)
+
+
+def _sum_stereo_wavs(
+    src_paths: Sequence[Path],
+    out_wav: Path,
+    *,
+    sample_rate: int = 44100,
+) -> Path:
+    """Decode one or more stem files to 44.1 kHz stereo and sum sample-accurately without clipping."""
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    if len(src_paths) == 1:
+        return decode_to_stereo_wav(src_paths[0], out_wav, sample_rate=sample_rate)
+
+    decoded_arrays: list[np.ndarray] = []
+    with tempfile.TemporaryDirectory(prefix="stem_coalesce_") as tmp_d:
+        for idx, sp in enumerate(src_paths):
+            tmp_w = Path(tmp_d) / f"part_{idx}.wav"
+            decode_to_stereo_wav(sp, tmp_w, sample_rate=sample_rate)
+            y, sr = sf.read(str(tmp_w), dtype="float32", always_2d=True)
+            assert sr == sample_rate
+            decoded_arrays.append(y)
+
+    max_len = max((len(a) for a in decoded_arrays), default=0)
+    mixed = np.zeros((max_len, 2), dtype=np.float32)
+    for arr in decoded_arrays:
+        ch = min(2, arr.shape[1])
+        mixed[: len(arr), :ch] += arr[:, :ch]
+    peak = float(np.max(np.abs(mixed))) if max_len > 0 else 0.0
+    if peak > 0.98:
+        mixed *= 0.98 / peak
+    sf.write(str(out_wav), mixed, sample_rate, subtype="PCM_16")
+    return out_wav
+
+
+def has_existing_separated_stems(stems_dir: str | Path) -> bool:
+    """Return True if `stems_dir` already has prepared solo WAVs or raw stem audio files."""
+    root = Path(stems_dir)
+    if not root.is_dir():
+        return False
+    solo_dir = root / "prepared" / "solo_wavs"
+    if solo_dir.is_dir():
+        for pt in ("lead", "rhythm", "guitar", "bass"):
+            sw = solo_dir / f"{pt}.wav"
+            if sw.is_file() and sw.stat().st_size > 1024:
+                return True
+    try:
+        parts, _, _ = discover_moises_stems(root)
+        return any(k in {"lead", "rhythm", "guitar", "bass"} for k in parts)
+    except FileNotFoundError:
+        return False
+
+
+def _collect_cached_separation_result(
+    provider: str,
+    out_dir: Path,
+    *,
+    prep: bool,
+    skip_mp4: bool,
+    drums_gain_db: float,
+    workflow: str | None = None,
+) -> StemSeparationResult:
+    """Build a `StemSeparationResult(cached=True)` from existing stems on disk without re-separating."""
+    manifest_p = out_dir / "prepared" / "stems_manifest.json"
+    manifest: PrepStemsManifest | None = None
+    if prep and not manifest_p.is_file():
+        manifest = prep_moises_stems(out_dir, drums_gain_db=drums_gain_db, skip_mp4=skip_mp4)
+    elif manifest_p.is_file():
+        try:
+            manifest = PrepStemsManifest.load_json(manifest_p)
+        except (OSError, json.JSONDecodeError):
+            manifest = None
+
+    stem_paths: dict[str, str] = {}
+    solo_dir = out_dir / "prepared" / "solo_wavs"
+    if solo_dir.is_dir():
+        for wav in sorted(solo_dir.glob("*.wav")):
+            stem_paths[wav.stem.lower()] = str(wav.resolve())
+    drums_path: str | None = manifest.drums_wav if (manifest and manifest.drums_wav) else None
+    if not stem_paths:
+        parts, d_file, _ = discover_moises_stems(out_dir)
+        stem_paths = {k: str(v.resolve()) for k, v in parts.items()}
+        if d_file is not None:
+            drums_path = str(d_file.resolve())
+            stem_paths["drums"] = drums_path
+
+    return StemSeparationResult(
+        provider=provider,
+        output_dir=str(out_dir.resolve()),
+        stem_paths=stem_paths,
+        drums_path=drums_path,
+        manifest=manifest,
+        workflow=workflow,
+        cached=True,
+    )
+
+
+@dataclass
+class StemSeparationResult:
+    """Outputs produced by a `StemSeparator.separate(...)` run."""
+
+    provider: str
+    output_dir: str
+    stem_paths: dict[str, str] = field(default_factory=dict)
+    drums_path: str | None = None
+    manifest: PrepStemsManifest | None = None
+    job_id: str | None = None
+    workflow: str | None = None
+    cached: bool = False
+
+
+class StemSeparator(ABC):
+    """Pluggable interface for automated multi-stem audio separation."""
+
+    provider_name: str = "base"
+
+    @abstractmethod
+    def separate(
+        self,
+        audio_path: str | Path | None,
+        output_dir: str | Path,
+        *,
+        prep: bool = True,
+        skip_mp4: bool = True,
+        drums_gain_db: float = -6.0,
+        force: bool = False,
+    ) -> StemSeparationResult:
+        """Separate `audio_path` into isolated stems under `output_dir` and optionally run `prep_moises_stems`."""
+
+
+class LocalDirStemSeparator(StemSeparator):
+    """No-API separator that discovers existing Moises/stem WAVs in `output_dir` and prepares them."""
+
+    provider_name = "local"
+
+    def separate(
+        self,
+        audio_path: str | Path | None,
+        output_dir: str | Path,
+        *,
+        prep: bool = True,
+        skip_mp4: bool = True,
+        drums_gain_db: float = -6.0,
+        force: bool = False,
+    ) -> StemSeparationResult:
+        out_dir = Path(output_dir).resolve()
+        if not has_existing_separated_stems(out_dir):
+            raise FileNotFoundError(
+                f"No existing separated stems found in {out_dir}. "
+                "Export stem WAVs into that folder or pass `--separator music-ai` / `--separator demucs`."
+            )
+        if force and prep:
+            raw_parts_exist = False
+            try:
+                pts, _, _ = discover_moises_stems(out_dir)
+                raw_parts_exist = bool(pts)
+            except FileNotFoundError:
+                raw_parts_exist = False
+            if raw_parts_exist:
+                manifest = prep_moises_stems(
+                    out_dir, drums_gain_db=drums_gain_db, skip_mp4=skip_mp4
+                )
+                stem_paths = {
+                    a.part: a.solo_wav
+                    for a in manifest.assets
+                    if a.solo_wav
+                }
+                return StemSeparationResult(
+                    provider=self.provider_name,
+                    output_dir=str(out_dir),
+                    stem_paths=stem_paths,
+                    drums_path=manifest.drums_wav,
+                    manifest=manifest,
+                    cached=False,
+                )
+        return _collect_cached_separation_result(
+            self.provider_name,
+            out_dir,
+            prep=prep,
+            skip_mp4=skip_mp4,
+            drums_gain_db=drums_gain_db,
+        )
+
+
+class DemucsStemSeparator(StemSeparator):
+    """Local `$0` stem separator backed by `demucs -n htdemucs_6s` (`guitar`, `bass`, `drums`)."""
+
+    provider_name = "demucs"
+
+    def __init__(self, model_name: str = "htdemucs_6s") -> None:
+        self.model_name = model_name
+
+    def separate(
+        self,
+        audio_path: str | Path | None,
+        output_dir: str | Path,
+        *,
+        prep: bool = True,
+        skip_mp4: bool = True,
+        drums_gain_db: float = -6.0,
+        force: bool = False,
+    ) -> StemSeparationResult:
+        out_dir = Path(output_dir).resolve()
+        if not force and has_existing_separated_stems(out_dir):
+            return _collect_cached_separation_result(
+                self.provider_name,
+                out_dir,
+                prep=prep,
+                skip_mp4=skip_mp4,
+                drums_gain_db=drums_gain_db,
+            )
+        if audio_path is None:
+            raise ValueError("DemucsStemSeparator requires `audio_path` (or `--youtube` / `--audio`).")
+        src = Path(audio_path).resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"Input audio file not found: {src}")
+        if importlib.util.find_spec("demucs") is None:
+            raise RuntimeError(
+                "Demucs is not installed. Install the optional [ears] group first:\n"
+                '  uv pip install -e ".[ears]"'
+            )
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        if importlib.util.find_spec("imageio_ffmpeg") is not None:
+            import imageio_ffmpeg
+
+            ffmpeg_dir = str(Path(imageio_ffmpeg.get_ffmpeg_exe()).parent)
+            env["PATH"] = ffmpeg_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory(prefix="demucs_sep_") as tmp_raw:
+            cmd = [
+                sys.executable,
+                "-m",
+                "demucs",
+                "-n",
+                self.model_name,
+                "-o",
+                tmp_raw,
+                str(src),
+            ]
+            subprocess.run(cmd, check=True, env=env)
+
+            raw_root = Path(tmp_raw)
+            stem_paths: dict[str, str] = {}
+            drums_dst: Path | None = None
+            for demucs_stem, canonical in (
+                ("guitar.wav", "guitar"),
+                ("bass.wav", "bass"),
+                ("drums.wav", "drums"),
+            ):
+                matches = list(raw_root.rglob(demucs_stem))
+                if not matches:
+                    continue
+                dst = out_dir / f"{canonical}.wav"
+                shutil.copy2(matches[0], dst)
+                stem_paths[canonical] = str(dst.resolve())
+                if canonical == "drums":
+                    drums_dst = dst
+
+        if not any(k in stem_paths for k in ("guitar", "bass")):
+            raise RuntimeError(f"Demucs ({self.model_name}) did not produce guitar.wav or bass.wav")
+
+        manifest: PrepStemsManifest | None = None
+        if prep:
+            manifest = prep_moises_stems(
+                out_dir, drums_gain_db=drums_gain_db, skip_mp4=skip_mp4
+            )
+            manifest.separator = {"provider": self.provider_name, "model": self.model_name}
+            manifest.save_json(Path(manifest.output_dir) / "stems_manifest.json")
+
+        return StemSeparationResult(
+            provider=self.provider_name,
+            output_dir=str(out_dir),
+            stem_paths=stem_paths,
+            drums_path=str(drums_dst.resolve()) if drums_dst is not None else None,
+            manifest=manifest,
+            cached=False,
+        )
+
+
+def _default_http_transport(
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes | None = None,
+) -> tuple[int, bytes]:
+    """Stdlib `urllib.request` HTTP transport with clean status/body extraction on HTTP errors."""
+    req_headers = dict(headers)
+    req_headers.setdefault(
+        "User-Agent",
+        "ai-tab-refiner/0.1 (+https://github.com/asconem/ai-tab-refiner)",
+    )
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return int(resp.status), resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = b""
+        try:
+            err_body = exc.read()
+        except Exception:
+            pass
+        return int(exc.code), err_body
+
+
+def _extract_result_download_urls(result_obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    """Recursively extract `(port_key, https_url)` pairs from a Music.ai `job['result']` payload."""
+    pairs: list[tuple[str, str]] = []
+    if isinstance(result_obj, Mapping):
+        # Handle `{"solo_guitars": {"url": "https://..."}}` or `{"downloadUrl": "https://..."}`
+        direct_url = result_obj.get("url") or result_obj.get("downloadUrl") or result_obj.get("download_url")
+        if isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")) and prefix:
+            parsed_ext = Path(urllib.parse.urlparse(direct_url).path).suffix.lower()
+            if parsed_ext not in _NON_AUDIO_SIDE_EXTENSIONS:
+                pairs.append((prefix, direct_url))
+            return pairs
+        for k, v in result_obj.items():
+            k_str = str(k).strip()
+            sub_key = k_str if k_str not in {"stems", "outputs", "files", "result", "guitar_parts"} else prefix
+            pairs.extend(_extract_result_download_urls(v, prefix=sub_key or k_str))
+    elif isinstance(result_obj, str) and result_obj.startswith(("http://", "https://")) and prefix:
+        parsed_ext = Path(urllib.parse.urlparse(result_obj).path).suffix.lower()
+        if parsed_ext not in _NON_AUDIO_SIDE_EXTENSIONS:
+            pairs.append((prefix, result_obj))
+    elif isinstance(result_obj, Sequence) and not isinstance(result_obj, (str, bytes, bytearray)):
+        for idx, item in enumerate(result_obj):
+            sub_p = f"{prefix}_{idx}" if prefix else f"stem_{idx}"
+            pairs.extend(_extract_result_download_urls(item, prefix=sub_p))
+    return pairs
+
+
+def _guess_audio_content_type(audio_path: Path) -> str:
+    ext = audio_path.suffix.lower()
+    explicit = {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".flac": "audio/flac",
+        ".m4a": "audio/mp4",
+        ".mp4": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".aac": "audio/aac",
+        ".webm": "audio/webm",
+    }
+    if ext in explicit:
+        return explicit[ext]
+    guessed, _ = mimetypes.guess_type(str(audio_path))
+    return guessed or "application/octet-stream"
+
+
+class MusicAiStemSeparator(StemSeparator):
+    """Automated multi-stem separator backed by Music.ai REST API (`Guitar Parts` + `Stems`).
+
+    Workflow protocol (`https://api.music.ai/v1`):
+    1. `GET /upload` -> temporary signed `uploadUrl` + `downloadUrl`
+    2. `PUT <uploadUrl>` -> binary audio upload
+    3. `POST /job` -> submit workflow (`solo_guitars`, `rhythm_guitars`, `bass`, `drums`)
+    4. `GET /job/<id>` -> poll until `SUCCEEDED`, download & normalize stems (coalescing
+       multi-rhythm splits such as `acoustic_guitar` + `rhythm_guitars` into `rhythm.wav`),
+       run `prep_moises_stems`, and delete the remote job (`DELETE /job/<id>`).
+    """
+
+    provider_name = "music-ai"
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        workflow: str | None = None,
+        base_url: str | None = None,
+        input_param_key: str = "inputUrl",
+        extra_params: Mapping[str, Any] | None = None,
+        poll_interval_sec: float = 4.0,
+        timeout_sec: float = 600.0,
+        delete_job_after: bool = True,
+        http_fn: HttpTransportFn | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        resolved_key = (api_key or os.environ.get("MUSIC_AI_API_KEY") or "").strip()
+        if not resolved_key:
+            raise ValueError(
+                "Music.ai API key is required. Pass `--music-ai-key <KEY>` or set the "
+                "`MUSIC_AI_API_KEY` environment variable."
+            )
+        self.api_key = resolved_key
+        self.workflow = (
+            workflow or os.environ.get("MUSIC_AI_WORKFLOW") or DEFAULT_MUSIC_AI_WORKFLOW
+        ).strip()
+        raw_base = (
+            base_url or os.environ.get("MUSIC_AI_BASE_URL") or DEFAULT_MUSIC_AI_BASE_URL
+        ).strip()
+        self.base_url = raw_base.rstrip("/")
+        self.input_param_key = input_param_key
+        self.extra_params = dict(extra_params) if extra_params else {}
+        self.poll_interval_sec = max(0.0, float(poll_interval_sec))
+        self.timeout_sec = max(1.0, float(timeout_sec))
+        self.delete_job_after = delete_job_after
+        self._http_fn: HttpTransportFn = http_fn or _default_http_transport
+        self._sleep_fn = sleep_fn
+
+    def _api_headers(self, *, json_body: bool = False) -> dict[str, str]:
+        hdrs = {
+            "Authorization": self.api_key,
+            "Accept": "application/json",
+        }
+        if json_body:
+            hdrs["Content-Type"] = "application/json"
+        return hdrs
+
+    @staticmethod
+    def _decode_json_response(status: int, body: bytes, context: str) -> dict[str, Any]:
+        text = body.decode("utf-8", errors="replace").strip()
+        if status < 200 or status >= 300:
+            hint = ""
+            if status == 401:
+                hint = " (check `MUSIC_AI_API_KEY` / `--music-ai-key`)"
+            elif status == 404 and "job" in context.lower():
+                hint = (
+                    " (verify `--music-ai-workflow` / `MUSIC_AI_WORKFLOW` matches a published "
+                    "workflow slug in your Music.ai dashboard)"
+                )
+            raise RuntimeError(
+                f"Music.ai {context} failed with HTTP {status}{hint}: {text[:300]}"
+            )
+        try:
+            parsed = json.loads(text) if text else {}
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Music.ai {context} returned non-JSON response (HTTP {status}): {text[:200]}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"Music.ai {context} returned unexpected JSON payload: {type(parsed).__name__}")
+        return parsed
+
+    def separate(
+        self,
+        audio_path: str | Path | None,
+        output_dir: str | Path,
+        *,
+        prep: bool = True,
+        skip_mp4: bool = True,
+        drums_gain_db: float = -6.0,
+        force: bool = False,
+    ) -> StemSeparationResult:
+        out_dir = Path(output_dir).resolve()
+        if not force and has_existing_separated_stems(out_dir):
+            return _collect_cached_separation_result(
+                self.provider_name,
+                out_dir,
+                prep=prep,
+                skip_mp4=skip_mp4,
+                drums_gain_db=drums_gain_db,
+                workflow=self.workflow,
+            )
+
+        if audio_path is None:
+            raise ValueError("MusicAiStemSeparator requires `audio_path` (or `--youtube` / `--audio`).")
+        src = Path(audio_path).resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"Input audio file not found: {src}")
+
+        # 1. Request temporary signed upload + download URLs
+        st_up, body_up = self._http_fn("GET", f"{self.base_url}/upload", self._api_headers(), None)
+        up_json = self._decode_json_response(st_up, body_up, "GET /upload")
+        upload_url = str(up_json.get("uploadUrl") or "").strip()
+        download_url = str(up_json.get("downloadUrl") or "").strip()
+        if not upload_url or not download_url:
+            raise RuntimeError(f"Music.ai GET /upload missing uploadUrl/downloadUrl: {up_json}")
+
+        # 2. PUT raw audio binary to signed cloud storage URL
+        content_type = _guess_audio_content_type(src)
+        audio_bytes = src.read_bytes()
+        st_put, body_put = self._http_fn(
+            "PUT",
+            upload_url,
+            {"Content-Type": content_type},
+            audio_bytes,
+        )
+        if st_put < 200 or st_put >= 300:
+            err_txt = body_put.decode("utf-8", errors="replace").strip()[:300]
+            raise RuntimeError(f"Music.ai signed file PUT failed with HTTP {st_put}: {err_txt}")
+
+        # 3. Create asynchronous separation job
+        job_params: dict[str, Any] = {self.input_param_key: download_url, **self.extra_params}
+        job_payload = {
+            "name": f"ai-tab-refiner:{out_dir.name}",
+            "workflow": self.workflow,
+            "params": job_params,
+        }
+        st_job, body_job = self._http_fn(
+            "POST",
+            f"{self.base_url}/job",
+            self._api_headers(json_body=True),
+            json.dumps(job_payload).encode("utf-8"),
+        )
+        job_created = self._decode_json_response(st_job, body_job, f"POST /job (workflow={self.workflow!r})")
+        job_id = str(job_created.get("id") or "").strip()
+        if not job_id:
+            raise RuntimeError(f"Music.ai POST /job did not return a job id: {job_created}")
+
+        # 4. Poll job completion until SUCCEEDED or terminal failure
+        deadline = time.monotonic() + self.timeout_sec
+        job_info: dict[str, Any] = {}
+        try:
+            while True:
+                st_poll, body_poll = self._http_fn(
+                    "GET",
+                    f"{self.base_url}/job/{job_id}",
+                    self._api_headers(),
+                    None,
+                )
+                job_info = self._decode_json_response(st_poll, body_poll, f"GET /job/{job_id}")
+                status = str(job_info.get("status") or "").upper()
+                if status == "SUCCEEDED":
+                    break
+                if status in {"FAILED", "REJECTED", "CANCELLED", "CANCELED", "ERROR"}:
+                    err_detail = job_info.get("error") or job_info.get("message") or job_info
+                    raise RuntimeError(
+                        f"Music.ai job {job_id} (workflow={self.workflow!r}) ended with status {status}: {err_detail}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Music.ai job {job_id} timed out after {self.timeout_sec:.0f}s (last status={status or 'UNKNOWN'})"
+                    )
+                self._sleep_fn(self.poll_interval_sec)
+
+            url_pairs = _extract_result_download_urls(job_info.get("result"))
+            if not url_pairs:
+                raise RuntimeError(
+                    f"Music.ai job {job_id} succeeded but returned no downloadable audio URLs in result: "
+                    f"{job_info.get('result')!r}"
+                )
+
+            out_dir.mkdir(parents=True, exist_ok=True)
+            downloaded_by_part: dict[str, list[Path]] = defaultdict(list)
+            with tempfile.TemporaryDirectory(prefix="music_ai_dl_") as dl_tmp:
+                for idx, (raw_port, file_url) in enumerate(url_pairs):
+                    part = normalize_separated_part_name(raw_port)
+                    url_ext = Path(urllib.parse.urlparse(file_url).path).suffix.lower()
+                    ext = url_ext if url_ext in AUDIO_EXTENSIONS else ".wav"
+                    st_dl, body_dl = self._http_fn("GET", file_url, {}, None)
+                    if st_dl < 200 or st_dl >= 300 or not body_dl:
+                        raise RuntimeError(
+                            f"Failed downloading Music.ai stem {raw_port!r} (HTTP {st_dl}) from {file_url}"
+                        )
+                    tmp_p = Path(dl_tmp) / f"{idx:02d}_{part}{ext}"
+                    tmp_p.write_bytes(body_dl)
+                    downloaded_by_part[part].append(tmp_p)
+
+                # If workflow emitted both split `lead` + `rhythm` AND a combined `guitar` stem,
+                # drop the redundant combined `guitar` stem so 2-guitar Lead/Rhythm routing is used.
+                if "lead" in downloaded_by_part and "rhythm" in downloaded_by_part and "guitar" in downloaded_by_part:
+                    downloaded_by_part.pop("guitar", None)
+
+                kept_parts = {"lead", "rhythm", "guitar", "bass", "drums"}
+                stem_paths: dict[str, str] = {}
+                drums_dst: Path | None = None
+                for part, src_list in sorted(downloaded_by_part.items()):
+                    if part not in kept_parts:
+                        continue
+                    dst_wav = out_dir / f"{part}.wav"
+                    _sum_stereo_wavs(src_list, dst_wav)
+                    stem_paths[part] = str(dst_wav.resolve())
+                    if part == "drums":
+                        drums_dst = dst_wav
+
+            if not any(k in stem_paths for k in ("lead", "rhythm", "guitar", "bass")):
+                raise RuntimeError(
+                    f"Music.ai job {job_id} completed (ports={[k for k, _ in url_pairs]}), "
+                    "but none mapped to fretted stems ('lead', 'rhythm', 'guitar', 'bass')."
+                )
+        finally:
+            if self.delete_job_after and job_id:
+                try:
+                    self._http_fn(
+                        "DELETE",
+                        f"{self.base_url}/job/{job_id}",
+                        self._api_headers(),
+                        None,
+                    )
+                except Exception:
+                    pass
+
+        manifest: PrepStemsManifest | None = None
+        if prep:
+            manifest = prep_moises_stems(
+                out_dir, drums_gain_db=drums_gain_db, skip_mp4=skip_mp4
+            )
+            manifest.separator = {
+                "provider": self.provider_name,
+                "workflow": self.workflow,
+                "job_id": job_id,
+            }
+            manifest.save_json(Path(manifest.output_dir) / "stems_manifest.json")
+
+        return StemSeparationResult(
+            provider=self.provider_name,
+            output_dir=str(out_dir),
+            stem_paths=stem_paths,
+            drums_path=str(drums_dst.resolve()) if drums_dst is not None else None,
+            manifest=manifest,
+            job_id=job_id,
+            workflow=self.workflow,
+            cached=False,
+        )
+
+
+def create_stem_separator(
+    provider: str = "auto",
+    *,
+    stems_dir: str | Path | None = None,
+    music_ai_api_key: str | None = None,
+    music_ai_workflow: str | None = None,
+    music_ai_base_url: str | None = None,
+    http_fn: HttpTransportFn | None = None,
+) -> StemSeparator:
+    """Instantiate a `StemSeparator` (`'auto'`, `'local'`, `'music-ai'`, or `'demucs'`).
+
+    In `'auto'` mode:
+    1. Uses `LocalDirStemSeparator` when `stems_dir` already contains separated stems;
+    2. Otherwise selects `MusicAiStemSeparator` when `music_ai_api_key` or `MUSIC_AI_API_KEY` is set;
+    3. Otherwise raises a clear `ValueError` explaining how to supply stems, set `MUSIC_AI_API_KEY`,
+       or opt into `--separator demucs`.
+    """
+    norm = re.sub(r"[\s_]+", "-", provider.strip().lower())
+    if norm in {"local", "moises", "dir"}:
+        return LocalDirStemSeparator()
+    if norm in {"music-ai", "musicai", "music.ai"}:
+        return MusicAiStemSeparator(
+            api_key=music_ai_api_key,
+            workflow=music_ai_workflow,
+            base_url=music_ai_base_url,
+            http_fn=http_fn,
+        )
+    if norm in {"demucs", "htdemucs", "htdemucs-6s"}:
+        return DemucsStemSeparator()
+    if norm == "auto":
+        if stems_dir is not None and has_existing_separated_stems(stems_dir):
+            return LocalDirStemSeparator()
+        eff_key = (music_ai_api_key or os.environ.get("MUSIC_AI_API_KEY") or "").strip()
+        if eff_key:
+            return MusicAiStemSeparator(
+                api_key=eff_key,
+                workflow=music_ai_workflow,
+                base_url=music_ai_base_url,
+                http_fn=http_fn,
+            )
+        raise ValueError(
+            "No separated stems found and `MUSIC_AI_API_KEY` is not set. "
+            "Either place Moises stem WAVs in `--stems-dir`, set `MUSIC_AI_API_KEY` "
+            "(with `--separator music-ai`), or pass `--separator demucs` for local 5-stem separation."
+        )
+    raise ValueError(
+        f"Unknown stem separator {provider!r}. Expected one of: 'auto', 'local', 'music-ai', 'demucs'."
+    )

@@ -59,12 +59,36 @@ from ai_tab_refiner.stems import (
     _classify_part_name,
     cleanup_moises_stems_dir,
     cleanup_workspace,
+    create_stem_separator,
+    derive_song_slug,
+    has_existing_separated_stems,
     prep_moises_stems,
     relocate_workspace_master_gp,
     sync_manifest_track_tunings,
     wrap_audio_to_youtube_mp4,
 )
 from ai_tab_refiner.sync_bridge import generate_sync_map_with_songsterr_runner
+
+def _load_local_dotenv() -> None:
+    """Auto-load key=value pairs from a local .env file if present."""
+    for candidate in (Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"):
+        if not candidate.is_file():
+            continue
+        for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, val)
+        break
+
+
+_load_local_dotenv()
 
 app = typer.Typer(
     name="ai-tab-refiner",
@@ -753,6 +777,116 @@ def prep_stems(
     console.print(table)
 
 
+@app.command("separate-stems")
+def separate_stems(
+    audio_file: Optional[Path] = typer.Option(
+        None, "--audio", "-a", exists=True, readable=True, help="Full-mix master audio file to separate."
+    ),
+    youtube: Optional[str] = typer.Option(
+        None, "--youtube", "-y", help="YouTube URL or video ID to download and separate."
+    ),
+    out_dir: Optional[Path] = typer.Option(
+        None,
+        "--out-dir",
+        "-d",
+        file_okay=False,
+        help="Target song stems directory (default: workspace/moises/<song-slug>).",
+    ),
+    separator: str = typer.Option(
+        "auto",
+        "--separator",
+        "-s",
+        help="Stem separator backend: 'auto' (Music.ai if MUSIC_AI_API_KEY set), 'music-ai', 'demucs', or 'local'.",
+    ),
+    music_ai_key: Optional[str] = typer.Option(
+        None,
+        "--music-ai-key",
+        envvar="MUSIC_AI_API_KEY",
+        help="Music.ai API key (or set MUSIC_AI_API_KEY env var).",
+    ),
+    music_ai_workflow: Optional[str] = typer.Option(
+        None,
+        "--music-ai-workflow",
+        envvar="MUSIC_AI_WORKFLOW",
+        help="Music.ai workflow slug (or set MUSIC_AI_WORKFLOW env var).",
+    ),
+    music_ai_base_url: Optional[str] = typer.Option(
+        None,
+        "--music-ai-base-url",
+        envvar="MUSIC_AI_BASE_URL",
+        help="Music.ai base API URL (defaults to https://api.music.ai/v1).",
+    ),
+    drums_db: float = typer.Option(-6.0, "--drums-db", help="Drums gain in dB when building anchored mixes."),
+    build_mp4: bool = typer.Option(False, "--mp4/--skip-mp4", help="Also encode YouTube-ready .mp4 files immediately."),
+    force: bool = typer.Option(False, "--force", help="Force re-separation even if stems already exist in out_dir."),
+    cache_dir: Path = typer.Option(Path(".cache"), "--cache-dir", help="Cache directory for YouTube downloads."),
+) -> None:
+    """Automatically separate full-mix audio into isolated stems via Music.ai or Demucs and prepare mixes."""
+    resolved_audio = audio_file
+    if resolved_audio is None and youtube is not None:
+        try:
+            resolved_audio = fetch_youtube_audio(youtube, output_dir=cache_dir / "youtube")
+        except Exception as exc:
+            console.print(f"[bold red]Error fetching YouTube audio:[/bold red] {exc}")
+            raise typer.Exit(code=1)
+
+    if out_dir is None:
+        if audio_file is not None:
+            slug = derive_song_slug(audio_file.name)
+        elif youtube is not None:
+            slug = derive_song_slug(extract_youtube_video_id(youtube))
+        else:
+            console.print("[bold red]Error:[/bold red] Provide --audio, --youtube, or --out-dir.")
+            raise typer.Exit(code=1)
+        out_dir = Path("workspace") / "moises" / slug
+
+    if resolved_audio is None and separator.strip().lower() not in {"local", "moises", "dir"} and not has_existing_separated_stems(out_dir):
+        console.print("[bold red]Error:[/bold red] Provide --audio <file> or --youtube <url> to separate stems.")
+        raise typer.Exit(code=1)
+
+    try:
+        sep = create_stem_separator(
+            separator,
+            stems_dir=out_dir if not force else None,
+            music_ai_api_key=music_ai_key,
+            music_ai_workflow=music_ai_workflow,
+            music_ai_base_url=music_ai_base_url,
+        )
+        res = sep.separate(
+            resolved_audio,
+            out_dir,
+            prep=True,
+            skip_mp4=not build_mp4,
+            drums_gain_db=drums_db,
+            force=force,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Stem separation failed:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    status_tag = "reused cached stems" if res.cached else "separated fresh stems"
+    wf_tag = f" | workflow=[cyan]{res.workflow}[/cyan]" if res.workflow else ""
+    job_tag = f" | job=[cyan]{res.job_id}[/cyan]" if res.job_id else ""
+    console.print(
+        Panel(
+            f"Provider: [bold green]{res.provider}[/bold green] ({status_tag}){wf_tag}{job_tag}\n"
+            f"Output dir: [cyan]{res.output_dir}[/cyan]\n"
+            f"Stems ready: [bold]{', '.join(sorted(res.stem_paths.keys()))}[/bold]",
+            title="Automated Stem Separation Complete",
+            expand=False,
+        )
+    )
+    if res.manifest and res.manifest.assets:
+        tbl = Table(title="Prepared Stem Assets")
+        tbl.add_column("Part", style="bold cyan")
+        tbl.add_column("Dur (s)", justify="right")
+        tbl.add_column("Anchored?")
+        tbl.add_column("Solo WAV")
+        for a in res.manifest.assets:
+            tbl.add_row(a.part, f"{a.duration_sec:.1f}", "yes" if a.drum_anchored else "no", a.solo_wav or "-")
+        console.print(tbl)
+
+
 @app.command()
 def merge(
     master_gp: Path = typer.Argument(
@@ -872,6 +1006,8 @@ def _discover_stem_wav_assets(
     auto_prep_if_missing: bool = False,
 ) -> tuple[dict[str, Path], dict[str, Path], dict[str, Path]]:
     """Return `(solo_wav_by_part, anchored_wav_by_part, youtube_mp4_by_part)` from `stems_dir`."""
+    if not stems_dir.is_dir():
+        return {}, {}, {}
     solo_wav_by_part: dict[str, Path] = {}
     anchored_wav_by_part: dict[str, Path] = {}
     youtube_mp4_by_part: dict[str, Path] = {}
@@ -901,6 +1037,67 @@ def _discover_stem_wav_assets(
             if key in wl and key not in solo_wav_by_part:
                 solo_wav_by_part[key] = wav
     return solo_wav_by_part, anchored_wav_by_part, youtube_mp4_by_part
+
+
+def _resolve_or_separate_stems_dir(
+    master_gp: Path,
+    stems_dir: Optional[Path],
+    *,
+    audio_file: Optional[Path],
+    youtube: Optional[str],
+    cache_dir: Path,
+    separator: str = "auto",
+    music_ai_key: Optional[str] = None,
+    music_ai_workflow: Optional[str] = None,
+    music_ai_base_url: Optional[str] = None,
+    force_separate: bool = False,
+    has_uploaded_gps: bool = False,
+) -> tuple[Path, Optional[Path], str]:
+    """Resolve `stems_dir` (auto-deriving `workspace/moises/<slug>` when omitted) and run `StemSeparator` when needed."""
+    if stems_dir is None:
+        ws_root = master_gp.parent.parent if master_gp.parent.name.lower() == "masters" else master_gp.parent
+        stems_dir = ws_root / "moises" / derive_song_slug(master_gp.name)
+
+    norm_sep = separator.strip().lower().replace("_", "-")
+    resolved_audio = audio_file
+    need_separation = force_separate or (
+        not has_uploaded_gps
+        and not has_existing_separated_stems(stems_dir)
+        and (
+            norm_sep in {"music-ai", "musicai", "music.ai", "demucs", "htdemucs", "htdemucs-6s"}
+            or (
+                norm_sep == "auto"
+                and bool((music_ai_key or os.environ.get("MUSIC_AI_API_KEY") or "").strip())
+                and (audio_file is not None or youtube is not None)
+            )
+        )
+    )
+    sep_summary = ""
+    if need_separation:
+        if resolved_audio is None and youtube is not None:
+            resolved_audio = fetch_youtube_audio(youtube, output_dir=cache_dir / "youtube")
+        sep = create_stem_separator(
+            separator,
+            stems_dir=stems_dir if not force_separate else None,
+            music_ai_api_key=music_ai_key,
+            music_ai_workflow=music_ai_workflow,
+            music_ai_base_url=music_ai_base_url,
+        )
+        sep_res = sep.separate(
+            resolved_audio,
+            stems_dir,
+            prep=True,
+            skip_mp4=True,
+            force=force_separate,
+        )
+        mode_tag = "cached" if sep_res.cached else "separated"
+        wf_lbl = f", workflow={sep_res.workflow}" if sep_res.workflow else ""
+        job_lbl = f", job={sep_res.job_id}" if sep_res.job_id else ""
+        sep_summary = (
+            f"Automated stem separation: [bold green]{sep_res.provider}[/bold green] "
+            f"({mode_tag}{wf_lbl}{job_lbl}; parts: {', '.join(sorted(sep_res.stem_paths.keys()))})"
+        )
+    return stems_dir, resolved_audio, sep_summary
 
 
 def _resolve_part_track_indices(tracks: Sequence[Any]) -> dict[str, Optional[int]]:
@@ -1027,13 +1224,12 @@ def triage(
     master_gp: Path = typer.Argument(
         ..., exists=True, readable=True, help="1-turn full-mix Master .gp file from Songsterr AI."
     ),
-    stems_dir: Path = typer.Option(
-        ...,
+    stems_dir: Optional[Path] = typer.Option(
+        None,
         "--stems-dir",
         "-d",
-        exists=True,
         file_okay=False,
-        help="Folder containing Moises stems (Lead Guitars, Rhythm Guitars, Bass, Drums WAVs).",
+        help="Folder for separated stems (defaults to workspace/moises/<song-slug> when using --separator).",
     ),
     audio_file: Optional[Path] = typer.Option(
         None, "--audio", exists=True, readable=True, help="Optional full-mix master audio file."
@@ -1046,6 +1242,35 @@ def triage(
     ),
     out: Optional[Path] = typer.Option(
         None, "--out", "-o", help="Output 0-extra-credit local refined .gp path."
+    ),
+    separator: str = typer.Option(
+        "auto",
+        "--separator",
+        "-s",
+        help="Stem separator backend when stems_dir lacks stems: 'auto' (Music.ai if MUSIC_AI_API_KEY set), 'music-ai', 'demucs', or 'local'.",
+    ),
+    music_ai_key: Optional[str] = typer.Option(
+        None,
+        "--music-ai-key",
+        envvar="MUSIC_AI_API_KEY",
+        help="Music.ai API key (or set MUSIC_AI_API_KEY env var).",
+    ),
+    music_ai_workflow: Optional[str] = typer.Option(
+        None,
+        "--music-ai-workflow",
+        envvar="MUSIC_AI_WORKFLOW",
+        help="Music.ai workflow slug (or set MUSIC_AI_WORKFLOW env var).",
+    ),
+    music_ai_base_url: Optional[str] = typer.Option(
+        None,
+        "--music-ai-base-url",
+        envvar="MUSIC_AI_BASE_URL",
+        help="Music.ai base API URL (defaults to https://api.music.ai/v1).",
+    ),
+    force_separate: bool = typer.Option(
+        False,
+        "--force-separate",
+        help="Force fresh stem separation even when stems already exist in stems_dir.",
     ),
     auto_unhalve: bool = typer.Option(
         True,
@@ -1074,18 +1299,38 @@ def triage(
     ),
     cache_dir: Path = typer.Option(Path(".cache"), "--cache-dir", help="Cache/report directory."),
 ) -> None:
-    """0-extra-credit local Moises un-scrambler + cleanup + Songsterr AI credit triage."""
+    """0-extra-credit local stem un-scrambler + cleanup + Songsterr AI credit triage."""
     import re
 
     relocated_master = False
     if auto_cleanup:
         master_gp, relocated_master = relocate_workspace_master_gp(master_gp)
 
+    try:
+        stems_dir, pre_resolved_audio, sep_summary = _resolve_or_separate_stems_dir(
+            master_gp,
+            stems_dir,
+            audio_file=audio_file,
+            youtube=youtube,
+            cache_dir=cache_dir,
+            separator=separator,
+            music_ai_key=music_ai_key,
+            music_ai_workflow=music_ai_workflow,
+            music_ai_base_url=music_ai_base_url,
+            force_separate=force_separate,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error resolving/separating stems:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
     solo_wav_by_part, anchored_wav_by_part, youtube_mp4_by_part = _discover_stem_wav_assets(
         stems_dir, auto_prep_if_missing=True
     )
     if not solo_wav_by_part:
-        console.print(f"[bold red]Error:[/bold red] No Moises stem WAVs found in {stems_dir}")
+        console.print(
+            f"[bold red]Error:[/bold red] No stem WAVs found in {stems_dir}. "
+            "Supply stem WAVs, set `MUSIC_AI_API_KEY` (with `--youtube` / `--audio`), or pass `--separator demucs`."
+        )
         raise typer.Exit(code=1)
 
     raw_doc = GPDocument.load(master_gp)
@@ -1098,17 +1343,21 @@ def triage(
         return resolved_parts.get(part.lower())
 
     yt_video_id: Optional[str] = extract_youtube_video_id(youtube) if youtube is not None else None
-    resolved_audio = audio_file
+    resolved_audio = pre_resolved_audio
     if resolved_audio is None:
-        local_mix_wav = next(
-            (
-                p
-                for p in sorted(stems_dir.iterdir())
-                if p.is_file()
-                and p.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a"}
-                and _classify_part_name(p.stem) == "mix"
-            ),
-            None,
+        local_mix_wav = (
+            next(
+                (
+                    p
+                    for p in sorted(stems_dir.iterdir())
+                    if p.is_file()
+                    and p.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a"}
+                    and _classify_part_name(p.stem) == "mix"
+                ),
+                None,
+            )
+            if stems_dir.is_dir()
+            else None
         )
         if local_mix_wav is not None:
             resolved_audio = local_mix_wav
@@ -1388,6 +1637,8 @@ def triage(
         ob, nb, tcs = unhalve_info
         bpm_lbl = ", ".join(f"{o:g}->{n:g} BPM" for o, n in tcs[:3])
         panel_lines.append(f"Half-time tempo fix: [bold green]{ob} -> {nb} bars[/bold green] ({bpm_lbl})")
+    if sep_summary:
+        panel_lines.append(sep_summary)
     if unscramble_summary:
         panel_lines.append(unscramble_summary)
     if triage_retune_reports:
@@ -1416,13 +1667,12 @@ def assemble(
     master_gp: Path = typer.Argument(
         ..., exists=True, readable=True, help="Master full-mix .gp file (Drums, Vocals, master tempo grid)."
     ),
-    stems_dir: Path = typer.Option(
-        ...,
+    stems_dir: Optional[Path] = typer.Option(
+        None,
         "--stems-dir",
         "-d",
-        exists=True,
         file_okay=False,
-        help="Folder containing exported stem .gp files (lead.gp, rhythm.gp, bass.gp) and optional solo WAVs.",
+        help="Folder containing exported stem .gp files (lead.gp, rhythm.gp, bass.gp) and/or solo WAVs.",
     ),
     audio_file: Optional[Path] = typer.Option(
         None, "--audio", exists=True, readable=True, help="Full-mix master audio file."
@@ -1434,6 +1684,35 @@ def assemble(
         None, "--songsterr-runner", help="Path to local songsterr-runner repo for alignment & re-gridding."
     ),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output assembled .gp path."),
+    separator: str = typer.Option(
+        "auto",
+        "--separator",
+        "-s",
+        help="Stem separator backend when stems_dir lacks stems: 'auto', 'music-ai', 'demucs', or 'local'.",
+    ),
+    music_ai_key: Optional[str] = typer.Option(
+        None,
+        "--music-ai-key",
+        envvar="MUSIC_AI_API_KEY",
+        help="Music.ai API key (or set MUSIC_AI_API_KEY env var).",
+    ),
+    music_ai_workflow: Optional[str] = typer.Option(
+        None,
+        "--music-ai-workflow",
+        envvar="MUSIC_AI_WORKFLOW",
+        help="Music.ai workflow slug (or set MUSIC_AI_WORKFLOW env var).",
+    ),
+    music_ai_base_url: Optional[str] = typer.Option(
+        None,
+        "--music-ai-base-url",
+        envvar="MUSIC_AI_BASE_URL",
+        help="Music.ai base API URL (defaults to https://api.music.ai/v1).",
+    ),
+    force_separate: bool = typer.Option(
+        False,
+        "--force-separate",
+        help="Force fresh stem separation even when stems already exist in stems_dir.",
+    ),
     refine_stems: bool = typer.Option(
         True, "--refine/--no-refine", help="Refine each merged track against its solo Moises WAV when present."
     ),
@@ -1474,6 +1753,10 @@ def assemble(
     if auto_cleanup:
         master_gp, relocated_master = relocate_workspace_master_gp(master_gp)
 
+    if stems_dir is None:
+        ws_root = master_gp.parent.parent if master_gp.parent.name.lower() == "masters" else master_gp.parent
+        stems_dir = ws_root / "moises" / derive_song_slug(master_gp.name)
+
     master_doc_preview = GPDocument.load(master_gp)
     master_tracks = master_doc_preview.list_tracks()
 
@@ -1486,19 +1769,46 @@ def assemble(
     default_suffix = "-moises-assembled" if "moises" in str(stems_dir).lower() else "-assembled"
     default_out = default_out_dir / f"{master_gp.stem}{default_suffix}{master_gp.suffix}"
     resolved_out = (out if out is not None else default_out).resolve()
-    gp_files = sorted(
-        p
-        for p in stems_dir.iterdir()
-        if p.is_file()
-        and p.suffix.lower() == ".gp"
-        and p.resolve() not in {master_gp.resolve(), resolved_out}
-        and not p.stem.lower().endswith(("-assembled", "-moises-local", "-optimized", "-refined"))
+    gp_files = (
+        sorted(
+            p
+            for p in stems_dir.iterdir()
+            if p.is_file()
+            and p.suffix.lower() == ".gp"
+            and p.resolve() not in {master_gp.resolve(), resolved_out}
+            and not p.stem.lower().endswith(("-assembled", "-moises-local", "-optimized", "-refined"))
+        )
+        if stems_dir.is_dir()
+        else []
     )
+    try:
+        stems_dir, pre_resolved_audio, asm_sep_summary = _resolve_or_separate_stems_dir(
+            master_gp,
+            stems_dir,
+            audio_file=audio_file,
+            youtube=youtube,
+            cache_dir=cache_dir,
+            separator=separator,
+            music_ai_key=music_ai_key,
+            music_ai_workflow=music_ai_workflow,
+            music_ai_base_url=music_ai_base_url,
+            force_separate=force_separate,
+            has_uploaded_gps=bool(gp_files),
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error resolving/separating stems:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+    if pre_resolved_audio is not None and audio_file is None:
+        audio_file = pre_resolved_audio
+
     solo_wav_by_part, anchored_wav_by_part, _ = _discover_stem_wav_assets(
         stems_dir, auto_prep_if_missing=(not gp_files)
     )
     if not gp_files and not solo_wav_by_part:
-        console.print(f"[bold red]Error:[/bold red] No stem .gp files or Moises WAVs found in {stems_dir}")
+        console.print(
+            f"[bold red]Error:[/bold red] No stem .gp files or stem WAVs found in {stems_dir}. "
+            "Supply stems, set `MUSIC_AI_API_KEY` (with `--youtube` / `--audio`), or pass `--separator demucs`."
+        )
         raise typer.Exit(code=1)
     master_guitar_idxs = [
         t.track_index
@@ -2403,6 +2713,8 @@ def assemble(
     ]
     if swap_notice:
         details.append(swap_notice)
+    if asm_sep_summary:
+        details.append(asm_sep_summary)
     if unscramble_notice:
         details.append(unscramble_notice)
     if unhalve_info is not None:

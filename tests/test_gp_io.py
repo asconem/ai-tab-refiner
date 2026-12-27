@@ -6263,6 +6263,216 @@ class TestMoisesStemPrepAndMerge:
         ergo = analyze_track_ergonomics(doc, 1)
         assert ergo.hard_defect_count == 0
 
+    def test_pluggable_stem_separator_music_ai_and_cli(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import io
+        from typing import Mapping
+        from typer.testing import CliRunner
+        from ai_tab_refiner.cli import app
+        from ai_tab_refiner.stems import (
+            LocalDirStemSeparator,
+            MusicAiStemSeparator,
+            PrepStemsManifest,
+            create_stem_separator,
+            derive_song_slug,
+            normalize_separated_part_name,
+        )
+
+        # 1. Slug & canonical port mapping
+        assert derive_song_slug("Iron_Maiden-The_Trooper-12-12-2026.gp") == "iron-maiden-the-trooper"
+        assert derive_song_slug("Aqueous-Random_Company-12-14-2026-moises-assembled.gp") == "aqueous-random-company"
+        assert normalize_separated_part_name("solo_guitars") == "lead"
+        assert normalize_separated_part_name("electric_lead") == "lead"
+        assert normalize_separated_part_name("rhythm_guitars") == "rhythm"
+        assert normalize_separated_part_name("acoustic_guitar") == "rhythm"
+        assert normalize_separated_part_name("all_guitars") == "guitar"
+        assert normalize_separated_part_name("bass_guitar") == "bass"
+        assert normalize_separated_part_name("drum_kit") == "drums"
+        assert normalize_separated_part_name("lead_vocals") == "vocals"
+        assert normalize_separated_part_name("piano") == "keys"
+
+        monkeypatch.delenv("MUSIC_AI_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="MUSIC_AI_API_KEY"):
+            MusicAiStemSeparator(api_key="")
+
+        # 2. Synthesize WAV payloads for mocked Music.ai stem outputs
+        sr = 44100
+        t = np.linspace(0.0, 0.5, int(0.5 * sr), endpoint=False, dtype=np.float32)
+
+        def _wav_bytes(freq_hz: float, amp: float = 0.4) -> bytes:
+            sig = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+            stereo = np.column_stack([sig, sig])
+            buf = io.BytesIO()
+            sf.write(buf, stereo, sr, format="WAV", subtype="PCM_16")
+            return buf.getvalue()
+
+        src_mix = tmp_path / "full_mix.wav"
+        src_mix.write_bytes(_wav_bytes(440.0))
+
+        stem_payloads = {
+            "https://cdn.music.ai/out/solo_guitars.wav": _wav_bytes(440.0),
+            "https://cdn.music.ai/out/rhythm_guitars.wav": _wav_bytes(220.0, amp=0.35),
+            "https://cdn.music.ai/out/acoustic_guitar.wav": _wav_bytes(330.0, amp=0.35),
+            "https://cdn.music.ai/out/all_guitars.wav": _wav_bytes(440.0),
+            "https://cdn.music.ai/out/bass.wav": _wav_bytes(110.0),
+            "https://cdn.music.ai/out/drums.wav": _wav_bytes(80.0, amp=0.30),
+        }
+
+        calls: list[tuple[str, str, dict[str, str], int]] = []
+        poll_states = iter(["QUEUED", "PROCESSING", "SUCCEEDED"])
+
+        def mock_http(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+        ) -> tuple[int, bytes]:
+            hdr = dict(headers)
+            calls.append((method, url, hdr, len(body) if body else 0))
+            if method == "GET" and url == "https://api.music.ai/v1/upload":
+                assert hdr.get("Authorization") == "test-key-123"
+                return 200, json.dumps(
+                    {
+                        "uploadUrl": "https://storage.googleapis.com/moises/up-slot-1",
+                        "downloadUrl": "https://storage.googleapis.com/moises/dl-slot-1",
+                    }
+                ).encode("utf-8")
+            if method == "PUT" and url == "https://storage.googleapis.com/moises/up-slot-1":
+                # Signed GCS PUT must NOT leak Music.ai Authorization header
+                assert "Authorization" not in hdr
+                assert hdr.get("Content-Type") == "audio/wav"
+                assert body == src_mix.read_bytes()
+                return 200, b""
+            if method == "POST" and url == "https://api.music.ai/v1/job":
+                assert hdr.get("Authorization") == "test-key-123"
+                assert body is not None
+                payload = json.loads(body.decode("utf-8"))
+                assert payload["workflow"] == "my-guitar-parts-wf"
+                assert payload["params"]["inputUrl"] == "https://storage.googleapis.com/moises/dl-slot-1"
+                return 201, json.dumps({"id": "job-42"}).encode("utf-8")
+            if method == "GET" and url == "https://api.music.ai/v1/job/job-42":
+                st = next(poll_states)
+                if st != "SUCCEEDED":
+                    return 200, json.dumps({"id": "job-42", "status": st}).encode("utf-8")
+                return 200, json.dumps(
+                    {
+                        "id": "job-42",
+                        "status": "SUCCEEDED",
+                        "result": {
+                            "guitar_parts": {
+                                "solo_guitars": "https://cdn.music.ai/out/solo_guitars.wav",
+                                "rhythm_guitars": "https://cdn.music.ai/out/rhythm_guitars.wav",
+                                "acoustic_guitar": {"url": "https://cdn.music.ai/out/acoustic_guitar.wav"},
+                            },
+                            "stems": {
+                                "guitars": "https://cdn.music.ai/out/all_guitars.wav",
+                                "bass": "https://cdn.music.ai/out/bass.wav",
+                                "drums": "https://cdn.music.ai/out/drums.wav",
+                                "chords_json": "https://cdn.music.ai/out/chords.json",
+                            },
+                        },
+                    }
+                ).encode("utf-8")
+            if method == "DELETE" and url == "https://api.music.ai/v1/job/job-42":
+                assert hdr.get("Authorization") == "test-key-123"
+                return 204, b""
+            if method == "GET" and url in stem_payloads:
+                return 200, stem_payloads[url]
+            return 404, b"not found"
+
+        out_stems = tmp_path / "moises" / "test-song"
+        sep = MusicAiStemSeparator(
+            api_key="test-key-123",
+            workflow="my-guitar-parts-wf",
+            poll_interval_sec=0.0,
+            http_fn=mock_http,
+            sleep_fn=lambda _: None,
+        )
+        res = sep.separate(src_mix, out_stems, prep=True, skip_mp4=True)
+        assert res.cached is False
+        assert res.job_id == "job-42"
+        assert res.workflow == "my-guitar-parts-wf"
+        # Redundant combined `guitar` stem dropped because split `lead` + `rhythm` both exist
+        assert set(res.stem_paths.keys()) == {"lead", "rhythm", "bass", "drums"}
+        assert any(m == "DELETE" and u.endswith("/job/job-42") for m, u, _, _ in calls)
+
+        # Verify rhythm_guitars (220 Hz) + acoustic_guitar (330 Hz) coalesced into rhythm.wav!
+        rhy_solo = out_stems / "prepared" / "solo_wavs" / "rhythm.wav"
+        assert rhy_solo.is_file()
+        y_rhy, sr_rhy = sf.read(str(rhy_solo), dtype="float32")
+        spec = np.abs(np.fft.rfft(y_rhy[:, 0]))
+        freqs = np.fft.rfftfreq(len(y_rhy), d=1.0 / sr_rhy)
+        i_220 = int(np.argmin(np.abs(freqs - 220.0)))
+        i_330 = int(np.argmin(np.abs(freqs - 330.0)))
+        assert spec[i_220] > 100.0 and spec[i_330] > 100.0
+
+        manifest_p = out_stems / "prepared" / "stems_manifest.json"
+        loaded_m = PrepStemsManifest.load_json(manifest_p)
+        assert loaded_m.separator == {
+            "provider": "music-ai",
+            "workflow": "my-guitar-parts-wf",
+            "job_id": "job-42",
+        }
+
+        # 3. Second call on same folder hits idempotent cache with 0 HTTP requests
+        calls_before = len(calls)
+        res_cached = sep.separate(src_mix, out_stems, prep=True, skip_mp4=True)
+        assert res_cached.cached is True
+        assert len(calls) == calls_before
+
+        # 4. Factory auto-detection & terminal FAILED job cleanup check
+        auto_local = create_stem_separator("auto", stems_dir=out_stems)
+        assert isinstance(auto_local, LocalDirStemSeparator)
+
+        empty_dir = tmp_path / "moises" / "empty-song"
+        with pytest.raises(ValueError, match="MUSIC_AI_API_KEY"):
+            create_stem_separator("auto", stems_dir=empty_dir)
+        monkeypatch.setenv("MUSIC_AI_API_KEY", "env-key-999")
+        auto_mai = create_stem_separator("auto", stems_dir=empty_dir)
+        assert isinstance(auto_mai, MusicAiStemSeparator)
+        assert auto_mai.api_key == "env-key-999"
+
+        deleted_failed: list[str] = []
+
+        def mock_failed_http(
+            method: str, url: str, headers: Mapping[str, str], body: bytes | None
+        ) -> tuple[int, bytes]:
+            if method == "GET" and url.endswith("/upload"):
+                return 200, json.dumps({"uploadUrl": "https://up/1", "downloadUrl": "https://dl/1"}).encode()
+            if method == "PUT":
+                return 200, b""
+            if method == "POST" and url.endswith("/job"):
+                return 201, json.dumps({"id": "job-fail"}).encode()
+            if method == "GET" and url.endswith("/job/job-fail"):
+                return 200, json.dumps({"id": "job-fail", "status": "FAILED", "error": "bad audio"}).encode()
+            if method == "DELETE" and url.endswith("/job/job-fail"):
+                deleted_failed.append(url)
+                return 204, b""
+            return 404, b""
+
+        fail_sep = MusicAiStemSeparator(
+            api_key="k",
+            workflow="wf",
+            http_fn=mock_failed_http,
+            sleep_fn=lambda _: None,
+        )
+        with pytest.raises(RuntimeError, match="job-fail.*FAILED"):
+            fail_sep.separate(src_mix, empty_dir)
+        assert len(deleted_failed) == 1
+
+        # 5. CLI `separate-stems --separator local` end-to-end check
+        runner = CliRunner()
+        cli_res = runner.invoke(
+            app,
+            ["separate-stems", "--out-dir", str(out_stems), "--separator", "local"],
+        )
+        assert cli_res.exit_code == 0
+        assert "Automated Stem Separation Complete" in cli_res.stdout
+
+
 
 
 

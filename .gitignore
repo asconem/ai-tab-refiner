@@ -8,3 +8,7 @@ workspace/
 *.egg-info/
 dist/
 build/
+.env
+.env.*
+*client_secret*.json
+*youtube_token*.json
