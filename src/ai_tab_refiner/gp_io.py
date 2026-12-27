@@ -971,10 +971,73 @@ class GPDocument:
             dynamic=dynamic,
         )
 
+    def _get_track_tuning_capo_fast(self, track_idx: int) -> tuple[list[int], int, bool]:
+        """Fast O(1) lookup of `(tuning, capo, is_fretted)` for `track_idx` without scanning bars."""
+        tid = self._track_order[track_idx]
+        tr = self._tracks_by_id[tid]
+        name = (tr.findtext("Name") or "").strip()
+        inst_type = (tr.findtext("InstrumentSet/Type") or "").strip()
+        inst_name = (tr.findtext("InstrumentSet/Name") or "").strip()
+        tuning: list[int] = []
+        capo = 0
+        for prop in tr.findall(".//Staves/Staff/Properties/Property"):
+            pname = prop.attrib.get("name")
+            if pname == "Tuning":
+                pitches_text = (prop.findtext("Pitches") or "").strip()
+                if pitches_text:
+                    tuning = [int(tok) for tok in pitches_text.split()]
+            elif pname == "CapoFret":
+                capo = int((prop.findtext("Fret") or "0").strip())
+        is_perc = (
+            inst_type.lower() in {"drumkit", "percussion", "drums"}
+            or (len(tuning) > 0 and all(p == 0 for p in tuning))
+        )
+        dummy = TrackInfo(
+            track_index=track_idx,
+            track_id=tid,
+            name=name,
+            short_name="",
+            instrument_type=inst_type,
+            instrument_name=inst_name,
+            tuning=tuning,
+            capo=capo,
+            fret_count=24,
+            is_percussion=is_perc,
+            note_count=0,
+            unique_note_count=0,
+        )
+        return tuning, capo, dummy.is_fretted
+
+    @staticmethod
+    def resolve_sounding_midi(
+        raw_xml_midi: int,
+        string_idx: int,
+        fret: int,
+        tuning: Sequence[int],
+        capo: int,
+        *,
+        is_fretted: bool = True,
+    ) -> int:
+        """Resolve true sounding concert MIDI pitch from GP8 XML `<Property name='Midi'>`.
+
+        Native Guitar Pro 7/8 and Songsterr `.gp` exports store `<Property name='Midi'>`
+        as the capo-relative pitch `tuning[string_idx] + fret` when `<CapoFret>` is `> 0`,
+        while playback (`alphaTab` `realValue`, GP8 RSE) sounds at `tuning[string_idx] + fret + capo`.
+        Accepts both native GP8 un-capoed XML and already-sounding XML while preserving
+        corrupt values so `verify_tuning_midi_invariance` still flags genuine mismatches.
+        """
+        if is_fretted and capo > 0 and 0 <= string_idx < len(tuning):
+            uncapoed = tuning[string_idx] + fret
+            if raw_xml_midi == uncapoed:
+                return uncapoed + capo
+        return raw_xml_midi
+
     def _track_cache_signature(
         self,
         track_idx: int,
         mbs: list[etree._Element],
+        tuning: Sequence[int] = (),
+        capo: int = 0,
     ) -> tuple:
         bar_ids: list[int] = []
         for mb in mbs:
@@ -987,6 +1050,8 @@ class GPDocument:
             len(self._voices_by_id),
             len(self._beats_by_id),
             len(self._notes_by_id),
+            tuple(tuning),
+            capo,
             tuple(bar_ids),
         )
 
@@ -1084,7 +1149,8 @@ class GPDocument:
             raise IndexError(f"Track index {track_idx} out of range")
 
         mbs = self.root.findall("MasterBars/MasterBar")
-        sig = self._track_cache_signature(track_idx, mbs)
+        tr_tuning, tr_capo, tr_is_fretted = self._get_track_tuning_capo_fast(track_idx)
+        sig = self._track_cache_signature(track_idx, mbs, tuning=tr_tuning, capo=tr_capo)
         cache_key = (track_idx, voice_slot, include_rests, sig)
         cached_beats = self._beats_cache.get(cache_key)
         if cached_beats is not None:
@@ -1136,7 +1202,7 @@ class GPDocument:
                             (
                                 string_idx,
                                 fret,
-                                midi,
+                                raw_midi,
                                 tie_origin,
                                 tie_destination,
                                 has_bend,
@@ -1149,6 +1215,14 @@ class GPDocument:
                                 vibrato,
                                 accent,
                             ) = intr
+                            midi = self.resolve_sounding_midi(
+                                raw_midi,
+                                string_idx,
+                                fret,
+                                tr_tuning,
+                                tr_capo,
+                                is_fretted=tr_is_fretted,
+                            )
                             occ = (mb_idx, v_slot, b_pos, n_pos)
                             note_records.append(
                                 NoteRecord(
@@ -1205,7 +1279,8 @@ class GPDocument:
         if track_idx < 0 or track_idx >= len(self._track_order):
             raise IndexError(f"Track index {track_idx} out of range")
         mbs = self.root.findall("MasterBars/MasterBar")
-        sig = self._track_cache_signature(track_idx, mbs)
+        tr_tuning, tr_capo, _ = self._get_track_tuning_capo_fast(track_idx)
+        sig = self._track_cache_signature(track_idx, mbs, tuning=tr_tuning, capo=tr_capo)
         n_key = (track_idx, sig)
         cached_notes = self._notes_cache.get(n_key)
         if cached_notes is not None:
@@ -1301,18 +1376,20 @@ class GPDocument:
         fret: int,
         transpose_octave: int = 0,
         transpose_chromatic: int = 0,
+        capo: int = 0,
     ) -> None:
         cls._set_note_string_fret(note_el, string_idx, fret)
+        xml_midi = midi - max(0, int(capo))
         m_el = note_el.find("Properties/Property[@name='Midi']/Number")
         if m_el is None:
             raise ValueError(f"Note id={note_el.attrib.get('id')} is missing Midi/Number")
-        m_el.text = str(midi)
+        m_el.text = str(xml_midi)
 
         cp_el = note_el.find("Properties/Property[@name='ConcertPitch']/Pitch")
         if cp_el is not None:
-            cls._set_pitch_element(cp_el, midi)
+            cls._set_pitch_element(cp_el, xml_midi)
 
-        transposed_midi = midi - (12 * transpose_octave) - transpose_chromatic
+        transposed_midi = xml_midi - (12 * transpose_octave) - transpose_chromatic
         tp_el = note_el.find("Properties/Property[@name='TransposedPitch']/Pitch")
         if tp_el is not None:
             cls._set_pitch_element(tp_el, transposed_midi)
@@ -1561,8 +1638,11 @@ class GPDocument:
             note_el = self._notes_by_id[nid]
             cur_s = int(note_el.findtext("Properties/Property[@name='String']/String"))
             cur_f = int(note_el.findtext("Properties/Property[@name='Fret']/Fret"))
-            midi = int(note_el.findtext("Properties/Property[@name='Midi']/Number"))
+            raw_midi = int(note_el.findtext("Properties/Property[@name='Midi']/Number"))
             if track is not None and track.is_fretted:
+                midi = self.resolve_sounding_midi(
+                    raw_midi, cur_s, cur_f, track.tuning, track.capo, is_fretted=True
+                )
                 if new_s < 0 or new_s >= len(track.tuning):
                     raise ValueError(f"Invalid string index {new_s} for track {track_idx}")
                 if track.tuning[new_s] + new_f + track.capo != midi:
@@ -1674,7 +1754,13 @@ class GPDocument:
                     f"tuning[{u.new_string}]+{u.new_fret}+{track.capo} != {u.new_midi}"
                 )
             cur = current_notes[u.occurrence_key]
-            if (cur.midi, cur.string_idx, cur.fret) != (u.new_midi, u.new_string, u.new_fret):
+            raw_cur_m_txt = self._notes_by_id[cur.note_id].findtext("Properties/Property[@name='Midi']/Number")
+            raw_cur_m = int(raw_cur_m_txt.strip()) if raw_cur_m_txt is not None else cur.midi
+            expected_xml_m = u.new_midi - max(0, int(track.capo))
+            if (
+                (cur.midi, cur.string_idx, cur.fret) != (u.new_midi, u.new_string, u.new_fret)
+                or raw_cur_m != expected_xml_m
+            ):
                 bar_i, v_slot, b_pos, n_pos = u.occurrence_key
                 changes_by_beat[(bar_i, v_slot, b_pos)][n_pos] = u
                 count += 1
@@ -1715,6 +1801,7 @@ class GPDocument:
                         upd.new_fret,
                         transpose_octave=track.transpose_octave,
                         transpose_chromatic=track.transpose_chromatic,
+                        capo=track.capo,
                     )
                     cloned_n.tail = orig_n_el.tail if orig_n_el.tail is not None else "\n    "
                     notes_container.append(cloned_n)
@@ -1917,9 +2004,10 @@ class GPDocument:
                     ia.text = "0"
                     props = etree.SubElement(note_el, "Properties")
 
+                    xml_midi = n.midi - max(0, int(track.capo))
                     cp_prop = etree.SubElement(props, "Property", name="ConcertPitch")
                     cp_pitch = etree.SubElement(cp_prop, "Pitch")
-                    self._set_pitch_element(cp_pitch, n.midi)
+                    self._set_pitch_element(cp_pitch, xml_midi)
 
                     f_prop = etree.SubElement(props, "Property", name="Fret")
                     f_val = etree.SubElement(f_prop, "Fret")
@@ -1933,12 +2021,12 @@ class GPDocument:
                     tp_pitch = etree.SubElement(tp_prop, "Pitch")
                     self._set_pitch_element(
                         tp_pitch,
-                        n.midi - (12 * track.transpose_octave) - track.transpose_chromatic,
+                        xml_midi - (12 * track.transpose_octave) - track.transpose_chromatic,
                     )
 
                     m_prop = etree.SubElement(props, "Property", name="Midi")
                     m_val = etree.SubElement(m_prop, "Number")
-                    m_val.text = str(n.midi)
+                    m_val.text = str(xml_midi)
 
                     note_el.tail = "\n    "
                     self._notes_by_id[nid] = note_el

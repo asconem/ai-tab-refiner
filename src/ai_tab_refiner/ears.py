@@ -444,7 +444,7 @@ def load_bar_windows(
         raw_bars = data.get("bars")
         if not isinstance(raw_bars, list):
             raise ValueError(f"Invalid sync_map.json format in {p}: missing 'bars' list")
-        windows = [
+        raw_windows = [
             BarWindow(
                 bar_index=int(entry["bar_index"]),
                 start_sec=float(entry["start_sec"]),
@@ -452,6 +452,21 @@ def load_bar_windows(
             )
             for entry in raw_bars
         ]
+        # Collapse back-to-back single-bar `<Repeat>` loops (`0, 0, 0, 0, 1`) to their final pass
+        # so the window abuts `bar_index + 1` at full ensemble level, and keep the first occurrence
+        # of any multi-bar section repeats so `windows` maps 1-to-1 to written `MasterBar` indices.
+        collapsed: list[BarWindow] = []
+        for w in raw_windows:
+            if collapsed and collapsed[-1].bar_index == w.bar_index:
+                collapsed[-1] = w
+            else:
+                collapsed.append(w)
+        seen_bars: set[int] = set()
+        windows = []
+        for w in collapsed:
+            if w.bar_index not in seen_bars:
+                seen_bars.add(w.bar_index)
+                windows.append(w)
         windows.sort(key=lambda w: w.bar_index)
         return windows
 

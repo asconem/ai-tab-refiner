@@ -61,6 +61,7 @@ class FretboardWeights:
     hopo_slide_string_change_penalty: float = 28.0
     low_string_mud_weight: float = 0.0
     is_bass_profile: bool = False
+    is_acoustic_profile: bool = False
     original_tiebreak: float = 0.02
     fallback_penalty: float = 50.0
 
@@ -80,6 +81,10 @@ BASS_FRETBOARD_WEIGHTS = FretboardWeights(
     low_string_mud_weight=0.55,
 )
 
+ACOUSTIC_FRETBOARD_WEIGHTS = FretboardWeights(
+    is_acoustic_profile=True,
+)
+
 
 def is_bass_tuning_or_instrument(
     tuning: Sequence[int],
@@ -92,14 +97,34 @@ def is_bass_tuning_or_instrument(
     return bool(tuning) and len(tuning) <= 5 and min(tuning) <= 35
 
 
+def is_acoustic_guitar_instrument(
+    instrument_type: str = "",
+    track_name: str = "",
+) -> bool:
+    """Return True when `instrument_type` or `track_name` indicates a non-cutaway steel/nylon acoustic guitar."""
+    il = instrument_type.lower()
+    nl = track_name.lower()
+    if "bass" in il or "bass" in nl:
+        return False
+    return (
+        "steelguitar" in il
+        or "nylonguitar" in il
+        or "acousticguitar" in il
+        or "acoustic" in il
+        or "acoustic" in nl
+    )
+
+
 def default_weights_for_track(
     tuning: Sequence[int],
     instrument_type: str = "",
     track_name: str = "",
 ) -> FretboardWeights:
-    """Select `BASS_FRETBOARD_WEIGHTS` for bass tracks and standard `FretboardWeights()` for guitars."""
+    """Select dedicated Bass, Acoustic Guitar, or Electric Guitar `FretboardWeights`."""
     if is_bass_tuning_or_instrument(tuning, instrument_type=instrument_type, track_name=track_name):
         return BASS_FRETBOARD_WEIGHTS
+    if is_acoustic_guitar_instrument(instrument_type=instrument_type, track_name=track_name):
+        return ACOUSTIC_FRETBOARD_WEIGHTS
     return FretboardWeights()
 
 
@@ -237,16 +262,49 @@ def pitched_voicing_and_notes(
     return tuple(p_v), p_n
 
 
-def is_unmutable_open_skip_chord(voicing: Sequence[tuple[int, int]]) -> bool:
-    """Return True when two open strings straddle `>= 1` skipped inner string (e.g. `x-0-x-0-x-x`).
+def is_unmutable_open_skip_chord(
+    voicing: Sequence[tuple[int, int]],
+    notes: Sequence[NoteRecord] | None = None,
+) -> bool:
+    """Return True when two simultaneously attacked open strings straddle `>= 1` skipped inner string (e.g. `x-0-x-0-x-x`).
 
-    When consecutive active strings `(s_lo, 0)` and `(s_hi, 0)` have `s_hi - s_lo >= 2`,
-    neither bordering string carries a fretting finger to flesh-mute the skipped inner
-    string(s) during pick strumming.
+    When consecutive active strings `(s_lo, 0)` and `(s_hi, 0)` have `s_hi - s_lo >= 2` and neither
+    open string is merely sustaining from a previous beat via `tie_destination`, neither bordering
+    string carries a fretting finger to flesh-mute the skipped inner string(s) during pick strumming.
+    Also exempts 2-note thumb+finger open-bass + open-high-`e` 9th/10th+ fingerstyle pinches
+    (`s_lo <= 2`, `s_hi >= 5`, `s_hi - s_lo >= 3`, e.g. `x-x-0-x-x-0`).
     """
     if len(voicing) < 2:
         return False
+    if notes is not None and len(notes) == len(voicing):
+        paired = sorted(zip(voicing, notes), key=lambda item: item[0][0])
+        if (
+            len(paired) == 2
+            and paired[0][0][1] == 0
+            and paired[1][0][1] == 0
+            and paired[0][0][0] <= 2
+            and paired[1][0][0] >= 5
+            and (paired[1][0][0] - paired[0][0][0]) >= 3
+        ):
+            return False
+        return any(
+            (paired[k + 1][0][0] - paired[k][0][0]) >= 2
+            and paired[k][0][1] == 0
+            and paired[k + 1][0][1] == 0
+            and not paired[k][1].tie_destination
+            and not paired[k + 1][1].tie_destination
+            for k in range(len(paired) - 1)
+        )
     by_s = sorted(voicing, key=lambda sf: sf[0])
+    if (
+        len(by_s) == 2
+        and by_s[0][1] == 0
+        and by_s[1][1] == 0
+        and by_s[0][0] <= 2
+        and by_s[1][0] >= 5
+        and (by_s[1][0] - by_s[0][0]) >= 3
+    ):
+        return False
     return any(
         (by_s[k + 1][0] - by_s[k][0]) >= 2 and by_s[k][1] == 0 and by_s[k + 1][1] == 0
         for k in range(len(by_s) - 1)
@@ -304,20 +362,80 @@ def is_contiguous_upper_f_shape_chord(
     min_f: int,
     span: int,
 ) -> bool:
-    """Return True for contiguous upper-string F-shape / inner-4-string E-shape grips (e.g. `x-10-10-9-8-x`).
+    """Return True for contiguous upper-string F-shape / inner-4-string E-shape grips (e.g. `x-10-10-9-8-x`, `x-14-14-12-12-x`).
 
-    Exempts standard blues/soul/Hendrix 4-string `A-D-G-B` grips (`s_lo == 1`, `span <= 2`,
-    `f(A) == min_f + 2 <= 12`, `f(highest) == min_f`, zero muted string gaps) from false
+    Exempts standard blues/soul/Hendrix/Frusciante 4-string `A-D-G-B` grips (`s_lo == 1`, `span <= 2`,
+    `min_f <= 12`, `f(A) == min_f + 2`, `f(highest) == min_f`, zero muted string gaps) from false
     `high_wound_chord` penalties while still catching muddy low-register `E:13/A:12/D:10/G:10` claws.
     """
     if len(by_string) < 3 or span > 2:
         return False
     s_lo, f_lo = by_string[0]
-    if s_lo < 1 or f_lo != min_f + 2 or f_lo > 12:
+    if s_lo < 1 or f_lo != min_f + 2 or min_f > 12:
         return False
     if by_string[-1][1] != min_f:
         return False
     return all((by_string[k + 1][0] - by_string[k][0]) == 1 for k in range(len(by_string) - 1))
+
+
+def is_movable_caged_inner_chord(
+    by_string: Sequence[tuple[int, int]],
+    min_f: int,
+    span: int,
+) -> bool:
+    """Return True for standard movable C-AGED inner-string `C-shape` / `m7` / thumb-over `Fmaj7` grips (`span <= 3`).
+
+    Matches three universal non-claw guitar chord shapes up to index `min_f <= 12`:
+    1. Contiguous `A-D-G-B` (`(1, 2, 3, 4)`) C-AGED `C-shape` major triad `(min_f+3, min_f+2, min_f, min_f+1)`
+       (e.g. `x-3-2-0-1-x` moved up to `x-6-5-3-4-x` or `x-15-14-12-13-x`);
+    2. Contiguous `A-D-G-B` (`(1, 2, 3, 4)`) 6th-string-form inner `m7` grip `(min_f+2, min_f+2, min_f, min_f+3)`
+       (e.g. `x-9-9-7-10-x` `Bm7/F#`);
+    3. Diagonal `D-G-B-e` (`(2, 3, 4, 5)`) `Fmaj7` staircase `(min_f+3, min_f+2, min_f+1, min_f)` with or without
+       a 6th-string Hendrix/Frusciante thumb-over root `s0` at `min_f <= f_thumb <= min_f + 1`
+       (e.g. `x-x-10-9-8-7` and `8-x-10-9-8-7` `Cmaj7`).
+    """
+    if len(by_string) < 4 or span > 3 or min_f <= 0 or min_f > 12:
+        return False
+    s_tuple = tuple(s for s, _ in by_string)
+    f_tuple = tuple(f for _, f in by_string)
+    if s_tuple == (1, 2, 3, 4):
+        return f_tuple in (
+            (min_f + 3, min_f + 2, min_f, min_f + 1),
+            (min_f + 2, min_f + 2, min_f, min_f + 3),
+        )
+    if s_tuple == (2, 3, 4, 5):
+        return f_tuple == (min_f + 3, min_f + 2, min_f + 1, min_f)
+    if s_tuple == (0, 2, 3, 4, 5):
+        return (min_f <= f_tuple[0] <= min_f + 1) and (
+            f_tuple[1:]
+            in (
+                (min_f + 3, min_f + 2, min_f + 1, min_f),
+                (min_f + 2, min_f + 1, min_f, min_f),
+            )
+        )
+    return False
+
+
+def is_open_high_e_bend_drone(
+    voicing: Sequence[tuple[int, int]],
+    notes: Sequence[NoteRecord],
+    *,
+    num_strings: int = 6,
+) -> bool:
+    """Return True for Hendrix/Frusciante upper-neck B-string bend over an open high-`e` drone (`B:15b + e:0`)."""
+    if num_strings < 6 or len(voicing) != 2 or len(notes) != 2:
+        return False
+    paired = sorted(zip(voicing, notes), key=lambda item: item[0][0])
+    (s_lo, f_lo), n_lo = paired[0]
+    (s_hi, f_hi), n_hi = paired[1]
+    return (
+        s_lo == num_strings - 2
+        and s_hi == num_strings - 1
+        and f_lo >= 10
+        and n_lo.has_bend
+        and f_hi == 0
+        and not n_hi.has_bend
+    )
 
 
 def is_blues_shuffle_sixth_voicing(
@@ -436,10 +554,7 @@ def is_compact_shell_voicing(
     """
     if len(voicing) < 2 or len(voicing) != len(notes):
         return False
-    if any(f <= 0 for _, f in voicing):
-        return False
-    frets = [f for _, f in voicing]
-    if (max(frets) - min(frets)) > max_shell_span:
+    if any(f < 0 for _, f in voicing):
         return False
     paired = sorted(zip(voicing, notes), key=lambda item: item[0][0])
     (s_bass, f_bass), n_bass = paired[0]
@@ -452,10 +567,24 @@ def is_compact_shell_voicing(
         return False
     if any((upper_s[k + 1] - upper_s[k]) != 1 for k in range(len(upper_s) - 1)):
         return False
-    if f_bass > max(upper_f) or any((f_bass - fu) > 1 for fu in upper_f):
-        return False
     min_upper_midi = min(n.midi for _, n in upper)
     if (min_upper_midi - n_bass.midi) < 14:
+        return False
+    # Open-bass fingerstyle 9th/10th+ pinches (e.g. `x-x-0-x-x-2` D3+F#4 or `x-x-0-x-x-0` D3+E4):
+    # thumb plucks open `E/A/D` (`f_bass == 0`) while fingers pluck open-position treble (`0 <= f_u <= 3`).
+    if f_bass == 0:
+        if max(upper_f) > 3:
+            return False
+        non_open_u = [fu for fu in upper_f if fu > 0]
+        if len(non_open_u) >= 2 and (max(non_open_u) - min(non_open_u)) > max_shell_span:
+            return False
+        return not is_unmutable_open_skip_chord(voicing, notes)
+    if any(fu <= 0 for fu in upper_f):
+        return False
+    frets = [f for _, f in voicing]
+    if (max(frets) - min(frets)) > max_shell_span:
+        return False
+    if any((f_bass - fu) > 1 for fu in upper_f):
         return False
     # Above fret 8, if the bass pitch itself is an open bass string (`E/A/D` in the track's tuning),
     # prefer the contiguous open-bass-pedal triad (e.g. x-x-0-11-10-10) over 10-x-x-11-10-10.
@@ -467,6 +596,28 @@ def is_compact_shell_voicing(
     if min(frets) >= 9 and n_bass.midi in open_bass_midis:
         return False
     return True
+
+
+def is_open_chord_damped_fifth_dyad(
+    voicing: Sequence[tuple[int, int]],
+    notes: Sequence[NoteRecord],
+    *,
+    is_bass: bool = False,
+    is_acoustic: bool = False,
+) -> bool:
+    """Return True for acoustic open-`G` (`3-x-0-x-x-x`) and open-`C` (`x-3-x-0-x-x`) fretted-bass + open-5th dyads.
+
+    On acoustic open `G` (`s0:f3 + s2:f0`) and open `C` (`s1:f3 + s3:f0`) boom-chick strumming, the
+    fretting finger on `E:3`/`A:3` flesh-mutes the adjacent skipped inner string while the open `D:0`/`G:0`
+    5th rings; keeps electric rock power-chord `3-x-0 -> 3-5` enforcement, un-mutable `0-x-3`, and fretted
+    skipped power-chord dyads penalized.
+    """
+    if is_bass or not is_acoustic or len(voicing) != 2 or len(notes) != 2:
+        return False
+    if abs(notes[1].midi - notes[0].midi) != 7:
+        return False
+    (s_lo, f_lo), (s_hi, f_hi) = sorted(voicing, key=lambda sf: sf[0])
+    return s_lo in (0, 1) and f_lo in (2, 3) and s_hi == (s_lo + 2) and f_hi == 0
 
 
 def is_open_string_unison_dyad(
@@ -506,15 +657,31 @@ def is_split_block_chord_gap(
     if not gap_positions:
         return False
     # Exempt standard open-position `0-2-2-x-0-0` / `x-0-2-x-0-0` rock chords where the
-    # `D:2` finger damps open `G` (`s=3`) while `B:0` and/or `e:0` ring open (`max_fret <= 3`).
+    # `D:2` finger damps open `G` (`s=3`) while `B:0` and/or `e:0` ring open (`max_fret <= 3`),
+    # as well as open damped-`G5`/`C5` partial strums (`3-x-0-0-x-x`, `x-3-x-0-0-x`) where
+    # the `E:3`/`A:3` finger damps `A`/`D` while the two open strings above ring open.
     if len(gap_positions) == 1:
         gk = gap_positions[0]
         if (
-            gaps[gk] == 1
+            len(by_s) >= 4
+            and by_s[0][0] <= 1
+            and gaps[gk] == 1
             and strings[gk] == 2
             and strings[gk + 1] == 4
             and max((f for _, f in by_s), default=0) <= 3
             and all(f == 0 for s, f in by_s if s >= 4)
+        ):
+            return False
+        if (
+            len(by_s) == 3
+            and gk == 0
+            and gaps[0] == 1
+            and by_s[0][0] in (0, 1)
+            and 1 <= by_s[0][1] <= 3
+            and by_s[1][0] == by_s[0][0] + 2
+            and by_s[2][0] == by_s[0][0] + 3
+            and by_s[1][1] == 0
+            and by_s[2][1] == 0
         ):
             return False
     if len(voicing) == 3 and len(notes) == 3:
@@ -573,6 +740,45 @@ def can_play_fretted_slide_on_any_string(
         if 1 <= fp <= eff_max_fret and 1 <= fc <= eff_max_fret and abs(fc - fp) <= max_slide_span:
             return True
     return False
+
+
+def is_chained_descending_slide_dive(
+    prev2_notes: Sequence[NoteRecord],
+    prev_notes: Sequence[NoteRecord],
+    cur_notes: Sequence[NoteRecord],
+    tuning: Sequence[int],
+    capo: int = 0,
+    max_fret: int = 22,
+    max_slide_span: int = 10,
+) -> bool:
+    """Return True when `prev2 -> prev -> cur` is a continuous 3-beat single-note descending slide dive
+    whose full pitch span cannot be kept all-fretted (`>= 1`) below the cutaway (`<= 17`) on any single string
+    (e.g. Dave Murray's `B:15\\ -> B:5\\ -> B:0` 15-semitone neck dive).
+    """
+    p2 = [n for n in prev2_notes if not n.muted]
+    p1 = [n for n in prev_notes if not n.muted]
+    p0 = [n for n in cur_notes if not n.muted]
+    if len(p2) != 1 or len(p1) != 1 or len(p0) != 1:
+        return False
+    n2, n1, n0 = p2[0], p1[0], p0[0]
+    if not (n2.midi > n1.midi > n0.midi):
+        return False
+    leg_prev = _match_articulated_legato_pairs(p2, p1)
+    leg_cur = _match_articulated_legato_pairs(p1, p0)
+    if not (leg_prev and leg_prev[0][3] and leg_cur and leg_cur[0][3]):
+        return False
+    eff_hi = min(17, max(1, max_fret - capo))
+    for open_m in tuning:
+        f2 = n2.midi - open_m - capo
+        f1 = n1.midi - open_m - capo
+        f0 = n0.midi - open_m - capo
+        if (
+            1 <= f0 < f1 < f2 <= eff_hi
+            and (f2 - f1) <= max_slide_span
+            and (f1 - f0) <= max_slide_span
+        ):
+            return False
+    return True
 
 
 def can_play_slide_on_any_string(
@@ -728,7 +934,102 @@ def enumerate_beat_voicings(
             return [original], True
         per_note_options.append(opts)
 
-    results: list[Voicing] = []
+    pitched_indices = [i for i, n in enumerate(notes) if not n.muted]
+    muted_indices = [i for i, n in enumerate(notes) if n.muted]
+
+    if pitched_indices and muted_indices:
+        # Collapse combinatorial `k!` permutations of unpitched `x` dampers on percussive
+        # funk-strum beats (e.g. 1 pitched note + 5 muted `x` notes = 120 permutations per string!)
+        # by enumerating all valid placements of `pitched_indices` and pairing each with its single
+        # optimal `n.midi`-preserving muted damper assignment (covering inner gaps first, then
+        # keeping muted notes on their original strings whenever free).
+        p_results: list[list[tuple[int, int]]] = []
+        p_chosen: list[tuple[int, int]] = []
+        p_used: set[int] = set()
+
+        def backtrack_pitched(p_pos: int, min_non_open: int | None, max_non_open: int | None) -> None:
+            if p_pos == len(pitched_indices):
+                p_results.append(list(p_chosen))
+                return
+            n_idx = pitched_indices[p_pos]
+            for s_idx, fret in per_note_options[n_idx]:
+                if s_idx in p_used:
+                    continue
+                new_min = min_non_open
+                new_max = max_non_open
+                if fret > 0:
+                    new_min = fret if new_min is None else min(new_min, fret)
+                    new_max = fret if new_max is None else max(new_max, fret)
+                    if new_max - new_min > max_span:
+                        continue
+                p_used.add(s_idx)
+                p_chosen.append((s_idx, fret))
+                backtrack_pitched(p_pos + 1, new_min, new_max)
+                p_chosen.pop()
+                p_used.remove(s_idx)
+
+        backtrack_pitched(0, None, None)
+
+        results = []
+        m_order = sorted(muted_indices, key=lambda mi: len(per_note_options[mi]))
+        for p_pl in p_results:
+            p_strings = {s for s, _ in p_pl}
+            p_s_min = min(p_strings)
+            p_s_max = max(p_strings)
+            inner_gap_s = {s for s in range(p_s_min + 1, p_s_max) if s not in p_strings}
+            best_m_score: tuple[int, int, int] | None = None
+            best_m_map: dict[int, tuple[int, int]] | None = None
+            cur_m_map: dict[int, tuple[int, int]] = {}
+            m_used = set(p_strings)
+
+            def assign_muted(m_pos: int, moved_cnt: int, fret_sum: int) -> None:
+                nonlocal best_m_score, best_m_map
+                if m_pos == len(m_order):
+                    uncovered = len(inner_gap_s - m_used)
+                    sc = (uncovered, moved_cnt, fret_sum)
+                    if best_m_score is None or sc < best_m_score:
+                        best_m_score = sc
+                        best_m_map = dict(cur_m_map)
+                    return
+                if best_m_score == (0, 0, 0):
+                    return
+                mi = m_order[m_pos]
+                orig_s = notes[mi].string_idx
+                opts_mi = sorted(
+                    per_note_options[mi],
+                    key=lambda sf: (
+                        0 if sf[0] in inner_gap_s else (1 if sf[0] == orig_s else 2),
+                        0 if sf[0] == orig_s else 1,
+                        sf[1],
+                    ),
+                )
+                for s_m, f_m in opts_mi:
+                    if s_m in m_used:
+                        continue
+                    nxt_moved = moved_cnt + (0 if s_m == orig_s else 1)
+                    nxt_fsum = fret_sum + f_m
+                    if best_m_score is not None and best_m_score[0] == 0 and (0, nxt_moved, nxt_fsum) >= best_m_score:
+                        continue
+                    m_used.add(s_m)
+                    cur_m_map[mi] = (s_m, f_m)
+                    assign_muted(m_pos + 1, nxt_moved, nxt_fsum)
+                    del cur_m_map[mi]
+                    m_used.remove(s_m)
+
+            assign_muted(0, 0, 0)
+            if best_m_map is not None:
+                full_v: list[tuple[int, int]] = [(0, 0)] * len(notes)
+                for p_pos, ni in enumerate(pitched_indices):
+                    full_v[ni] = p_pl[p_pos]
+                for mi, sf_m in best_m_map.items():
+                    full_v[mi] = sf_m
+                results.append(tuple(full_v))
+
+        if not results:
+            return [original], True
+        return results, False
+
+    results = []
     chosen: list[tuple[int, int]] = []
     used_strings: set[int] = set()
 
@@ -804,18 +1105,32 @@ def _emission_cost(
     cost = weights.fallback_penalty if is_fallback else 0.0
 
     p_voicing, p_notes = pitched_voicing_and_notes(voicing, notes)
-    if len(p_voicing) < len(voicing) and len(p_voicing) >= 2:
-        # Mixed pitched + muted `x` beat (e.g. Hendrix `s1:f7 + s2:x + s3:f9` octave):
-        # keep muted damper strings inside the skipped string gap (or on their original string)
-        p_s_min = min(s for s, _ in p_voicing)
-        p_s_max = max(s for s, _ in p_voicing)
-        has_inner_gap = (p_s_max - p_s_min + 1) > len(p_voicing)
-        for (s_v, _), (s_o, _), n_v in zip(voicing, original, notes):
-            if n_v.muted:
-                if has_inner_gap and not (p_s_min < s_v < p_s_max):
+    muted_count = len(voicing) - len(p_voicing)
+    if muted_count > 0 and len(p_voicing) >= 2:
+        # Mixed pitched + muted `x` beat:
+        # penalize a misplaced muted damper ONLY when an inner string gap inside `p_s_min..p_s_max`
+        # was left uncovered while an available `x` damper sat outside `p_s_min..p_s_max`
+        # (e.g. Hendrix `s1:f7 + s3:f9 + s4:x`); outer funk-strum `x` dampers (`x-7-x-7-x-x`) are valid.
+        p_strings_set = {s for s, _ in p_voicing}
+        m_strings_set = {s_v for (s_v, _), n_v in zip(voicing, notes) if n_v.muted}
+        p_s_min = min(p_strings_set)
+        p_s_max = max(p_strings_set)
+        uncovered_inner = {
+            s_mid
+            for s_mid in range(p_s_min + 1, p_s_max)
+            if s_mid not in p_strings_set and s_mid not in m_strings_set
+        }
+        if uncovered_inner:
+            for (s_v, _), n_v in zip(voicing, notes):
+                if n_v.muted and not (p_s_min < s_v < p_s_max):
                     cost += 4.5
-                elif not has_inner_gap and s_v != s_o:
-                    cost += 1.5
+    if not weights.is_bass_profile and muted_count >= 2:
+        # Percussive multi-string funk rake (`>= 2` simultaneous `x` mutes):
+        # open treble strings (`G/B/e`, `s >= 3`) cannot ring cleanly through a flat muting hand
+        # (backed symmetrically by `funk_strum_open_string` in `analyze_track_ergonomics`).
+        for s_p, f_p in p_voicing:
+            if f_p == 0 and s_p >= 3:
+                cost += 8.5
 
     non_open = [f for _, f in p_voicing if f > 0]
     span = (max(non_open) - min(non_open)) if len(non_open) > 1 else 0
@@ -857,6 +1172,24 @@ def _emission_cost(
         has_b = is_single and bool(p_notes) and p_notes[0].has_bend
         for s_idx, f_val in p_voicing:
             phys_f = (f_val + capo) if f_val > 0 else 0
+            if weights.is_acoustic_profile:
+                if is_single:
+                    if s_idx == 0 and phys_f >= 12:
+                        cost += 8.5 + 0.55 * (phys_f - 12)
+                    elif s_idx == 1 and phys_f >= 13:
+                        cost += 8.5 + 0.55 * (phys_f - 13)
+                    elif s_idx == 2 and phys_f >= 15:
+                        cost += 8.5 + 0.50 * (phys_f - 15)
+                    elif phys_f >= 16:
+                        cost += 1.6 + 0.65 * (phys_f - 15)
+                else:
+                    if s_idx == 0 and phys_f >= 12:
+                        cost += 2.2 + 0.55 * (phys_f - 12)
+                    elif s_idx == 1 and phys_f >= 13:
+                        cost += 2.2 + 0.55 * (phys_f - 13)
+                    elif s_idx == 2 and phys_f >= 15:
+                        cost += 2.0 + 0.50 * (phys_f - 15)
+                continue
             if s_idx == 0 and phys_f >= 14:
                 cost += 0.45 * (phys_f - 13)
                 if is_single and phys_f >= 16:
@@ -871,8 +1204,17 @@ def _emission_cost(
                     cost += 1.5 + 0.35 * (phys_f - 20)
             elif is_single and s_idx == 3 and phys_f >= 20:
                 cost += 0.85 * (phys_f - 19)
-            elif is_single and s_idx == 4 and phys_f >= 21:
-                cost += 0.55 * (phys_f - 20)
+            elif is_single and s_idx == 4 and phys_f >= 20:
+                cost += 1.25 * (phys_f - 19)
+
+    # Non-cutaway acoustic guitars (`steelGuitar`/`nylonGuitar`) join the body at fret 14:
+    # penalize multi-note dyads/chords reaching physical fret >= 15 over the body heel when
+    # upper-string <= 14th-fret voicings exist (e.g. `B:12 + e:14` instead of `G:16 + B:19`).
+    if weights.is_acoustic_profile and len(non_open) >= 2:
+        for f_val in non_open:
+            phys_fa = f_val + capo
+            if phys_fa >= 15:
+                cost += 3.5 + 1.8 * (phys_fa - 14)
 
     # Encourage open strings when the chord itself sits in open position
     # (never reward open strings on awkward multi-skip dyads like s1:f2 + s4:f0,
@@ -896,7 +1238,7 @@ def _emission_cost(
 
         if is_split_block_chord_gap(p_voicing, p_notes):
             cost += weights.chord_split_block_gap_weight
-        if is_unmutable_open_skip_chord(p_voicing):
+        if is_unmutable_open_skip_chord(p_voicing, p_notes):
             cost += 6.5
 
         # Close-interval dyads (<= 7 semitones: 3rds, 4ths, tritones, power chords) belong
@@ -904,7 +1246,12 @@ def _emission_cost(
         # naturally skip 1 string and are unaffected.
         if len(p_voicing) == 2 and len(p_notes) == 2 and max_internal_gap >= 1:
             interval = abs(p_notes[0].midi - p_notes[1].midi)
-            if interval <= 7:
+            if interval <= 7 and not is_open_chord_damped_fifth_dyad(
+                p_voicing,
+                p_notes,
+                is_bass=weights.is_bass_profile,
+                is_acoustic=weights.is_acoustic_profile,
+            ):
                 cost += weights.chord_close_dyad_skip_weight * max_internal_gap
 
         # Penalize backwards/inverted wide reaches (higher fret on a lower string across >=2 strings,
@@ -914,7 +1261,8 @@ def _emission_cost(
         min_f = min(non_open) if non_open else 0
         index_barre = is_index_rooted_barre(by_string, min_f, span)
         upper_f_chord = is_contiguous_upper_f_shape_chord(by_string, min_f, span)
-        if not index_barre:
+        caged_inner_chord = is_movable_caged_inner_chord(by_string, min_f, span)
+        if not index_barre and not caged_inner_chord:
             is_two_note_dyad = len(by_string) == 2
             for i_lo in range(len(by_string)):
                 s_lo, f_lo = by_string[i_lo]
@@ -931,8 +1279,8 @@ def _emission_cost(
         # Penalize muddy high-fret 3+ note chords on thick wound low strings (Low E / A at fret >= 10,
         # especially backwards inversions like E:13/A:12/D:10/G:10 or A:12/D:10/G:10 where the wound
         # bass string sits higher up the neck than the upper strings instead of a normal barre root,
-        # inner-4-string E-shape grip `x-10-10-9-8-x`, or `8-12-10` blues shuffle).
-        if len(non_open) >= 3 and not upper_f_chord and not blues_shuffle_sixth:
+        # inner-4-string E-shape grip `x-10-10-9-8-x` / `x-14-14-12-12-x`, C-AGED C-shape, or `8-12-10` blues shuffle).
+        if len(non_open) >= 3 and not upper_f_chord and not caged_inner_chord and not blues_shuffle_sixth:
             for s_idx, f_val in by_string:
                 phys_fw = f_val + capo
                 if s_idx <= 1 and phys_fw >= 10:
@@ -943,20 +1291,37 @@ def _emission_cost(
                 elif s_idx == 2 and phys_fw >= 13 and f_val > min_f and span >= 3:
                     cost += 0.5 * weights.chord_high_wound_weight * (phys_fw - 12)
 
+    num_str_em = len(tuning) if tuning else 6
+    # Unconnected exit/entry slides (`4 | 8 | 16 | 32`) cannot be articulated by a fretting finger on fret 0
+    for (s_sl, f_sl), n_sl in zip(p_voicing, p_notes):
+        if f_sl == 0 and n_sl.slide_flags is not None and (n_sl.slide_flags & 0b111100) != 0:
+            cost += 14.0
     open_count = sum(1 for _, f in p_voicing if f == 0)
+    non_pm_open_count = sum(
+        1
+        for (s_o, f_o), n_o in zip(p_voicing, p_notes)
+        if f_o == 0 and not (n_o.palm_muted and s_o >= 1)
+    )
     if open_count > 0:
         if non_open and max(non_open) > weights.open_position_max_fret:
-            if is_open_string_unison_dyad(p_voicing, p_notes):
+            if is_open_string_unison_dyad(p_voicing, p_notes) or is_open_high_e_bend_drone(
+                p_voicing, p_notes, num_strings=num_str_em
+            ):
                 pass
             elif is_open_bass_pedal_voicing(p_voicing):
                 cost += 2.5
             else:
                 cost += weights.open_with_high_fret_weight * (max(non_open) - 3.0) * open_count
-        elif max_internal_gap <= 1 and not is_unmutable_open_skip_chord(p_voicing):
+        elif (
+            non_pm_open_count > 0
+            and muted_count < 2
+            and max_internal_gap <= 1
+            and not is_unmutable_open_skip_chord(p_voicing, p_notes)
+        ):
             bonus = weights.open_string_bonus * (
                 weights.chord_open_bonus_scale if len(p_voicing) > 1 else 1.0
             )
-            cost -= bonus * open_count
+            cost -= bonus * non_pm_open_count
 
     # Gentle ergonomic preference against bending at fret 1 (preserving genuine open-position `e:1b`
     # curls while preferring mid-neck `B`/`G` boxes when unanchored) plus decisive penalties against
@@ -965,10 +1330,10 @@ def _emission_cost(
     for note, (s_b, f) in zip(p_notes, p_voicing):
         if note.has_bend:
             if is_stiff_low_fret_single_bend(s_b, f, note.bend_semitones, is_bass=weights.is_bass_profile):
-                cost += 11.0 * weights.bend_nut_proximity_cost
+                cost += 16.0 * weights.bend_nut_proximity_cost
             elif f == 1:
                 if not weights.is_bass_profile and is_multi_pitched:
-                    cost += 11.0 * weights.bend_nut_proximity_cost
+                    cost += 16.0 * weights.bend_nut_proximity_cost
                 else:
                     cost += weights.bend_nut_proximity_cost
             elif not weights.is_bass_profile:
@@ -980,14 +1345,22 @@ def _emission_cost(
                     cost += 0.85 * weights.bend_nut_proximity_cost
             if not weights.is_bass_profile and is_multi_pitched:
                 if f <= 3:
-                    cost += 11.0 * weights.bend_nut_proximity_cost
+                    cost += 16.0 * weights.bend_nut_proximity_cost
                 elif f == 4:
                     cost += 2.5 * weights.bend_nut_proximity_cost
                 if (f <= 6 or s_b <= 2) and any(
                     s_o == s_b + 1 and f_o == f and not n_o.has_bend
                     for (s_o, f_o), n_o in zip(p_voicing, p_notes)
                 ):
-                    cost += 11.0 * weights.bend_nut_proximity_cost
+                    cost += 16.0 * weights.bend_nut_proximity_cost
+                elif any(
+                    f_o > 0
+                    and not n_o.has_bend
+                    and s_b > s_o
+                    and ((s_b - s_o) >= 2 or f > f_o)
+                    for (s_o, f_o), n_o in zip(p_voicing, p_notes)
+                ):
+                    cost += 16.0 * weights.bend_nut_proximity_cost
 
     # Reward single-note arpeggio tones that trace the exact (string, fret) grip of an
     # adjacent chord in the same phrase (e.g. holding B:3 / G:4 / D:3 across Bars 53-59
@@ -1001,8 +1374,9 @@ def _emission_cost(
 
     if (
         box_single_positions
-        and len(p_voicing) == 1
-        and p_voicing[0] in box_single_positions
+        and 1 <= len(p_voicing) <= 2
+        and len(set(p_voicing)) == len(p_voicing)
+        and all(sf in box_single_positions for sf in p_voicing)
     ):
         cost -= weights.single_bar_box_bonus
 
@@ -1027,6 +1401,8 @@ def _transition_cost(
     capo: int = 0,
     max_fret: int = 22,
     carry_open_anchor: tuple[float, float] | None = None,
+    prev_duration_quarters: float = 1.0,
+    exempt_open_dive_slide: bool = False,
 ) -> float:
     # 1. Hard lock for tied notes
     for prev_i, cur_j in tied_pairs:
@@ -1073,7 +1449,7 @@ def _transition_cost(
             and bool(prev_fs_set)
             and prev_fs_set == cur_fs_set
             and min(prev_fs_set) >= 3
-            and (min(a_prev, a_cur) + capo) >= 12.0
+            and (min(a_prev, a_cur) + capo) >= 7.0
         )
         adj_cross_str = bool(
             prev_fs_set
@@ -1082,8 +1458,24 @@ def _transition_cost(
             and min(abs(sp - sc) for sp in prev_fs_set for sc in cur_fs_set) == 1
             and not (max(cur_fs_set) < min(prev_fs_set) and a_cur > a_prev and (a_cur + capo) >= 17.0)
         )
+        is_connected_same_str_hopo = (
+            rest_quarters == 0.0
+            and len(p_prev_v) == 1
+            and len(p_cur_v) == 1
+            and bool(prev_fs_set)
+            and prev_fs_set == cur_fs_set
+            and bool(p_prev_n)
+            and bool(p_cur_n)
+            and p_prev_n[0].hopo_origin
+            and p_cur_n[0].hopo_destination
+            and is_reachable_hopo_span(
+                p_prev_v[0][1], p_cur_v[0][1], is_bass=weights.is_bass_profile
+            )
+        )
         hopo_shifts_box = (
-            len(p_prev_v) == 1
+            not is_connected_same_str_hopo
+            and prev_fs_set != cur_fs_set
+            and len(p_prev_v) == 1
             and len(p_cur_v) == 1
             and bool(p_prev_n)
             and bool(p_cur_n)
@@ -1092,30 +1484,56 @@ def _transition_cost(
                 or (a_cur < a_prev and (p_prev_n[0].hopo_origin or p_cur_n[0].hopo_destination))
             )
         )
-        if (
-            not weights.is_bass_profile
-            and rest_quarters <= 0.50
-            and min(a_prev, a_cur) >= 4.0
+        if is_connected_same_str_hopo:
+            # Connected same-string hammer-on/pull-off within reachable span keeps the wrist stationary
+            dist *= 0.25
+        elif (
+            rest_quarters <= 0.50
+            and min(a_prev, a_cur) >= (3.0 if weights.is_bass_profile else 4.0)
             and abs(dist - 2.0) < 1e-6
-            and (adj_cross_str or same_single_str)
+            and (adj_cross_str or (not weights.is_bass_profile and same_single_str))
             and not hopo_shifts_box
         ):
             dist = 1.1
+        elif (
+            not weights.is_bass_profile
+            and rest_quarters <= 0.50
+            and (min(a_prev, a_cur) + capo) >= 10.0
+            and abs(dist - 3.0) < 1e-6
+            and (adj_cross_str or same_single_str)
+            and not hopo_shifts_box
+        ):
+            # Upper-neck index-to-pinky 3-fret pentatonic box alternation (e.g. `e:12 <-> B:15`, `e:12 <-> e:15`)
+            dist = 1.45
         shift_c = weights.shift_weight * dist
         if dist > weights.large_shift_threshold:
             excess = dist - weights.large_shift_threshold
             shift_c += weights.large_shift_quadratic * (excess * excess)
         cost += rest_factor * shift_c
+        if dist >= 7.0 and rest_quarters < 4.0:
+            has_same_str_slide = bool(
+                rest_quarters == 0.0
+                and any(
+                    is_s and p_prev_v[ip][0] == p_cur_v[jc][0]
+                    for ip, jc, _ih, is_s in _match_articulated_legato_pairs(p_prev_n, p_cur_n)
+                )
+            )
+            if not has_same_str_slide:
+                cost += 2.6 + 0.5 * (dist - 6.5)
     elif a_prev is not None and a_cur is None:
         # Playing an open string leaves the fretting hand hovering near `a_prev`; avoid gratuitous
-        # mid-neck open-string bounces while charging real cross-neck shifts via `carry_open_anchor`.
+        # mid-neck open-string bounces (especially un-articulated open treble drops `G:0/B:0/e:0`
+        # from `>= 6th`-fret lead boxes, while keeping `E/A/D` open-bass pedal gallops gentle).
+        cur_has_non_pm_open = any(not (n_o.palm_muted and s_o >= 1) for (s_o, _), n_o in zip(p_cur_v, p_cur_n))
         if a_prev <= weights.open_position_max_fret:
-            cost -= 0.15 * weights.open_string_bonus
+            if cur_has_non_pm_open:
+                cost -= 0.15 * weights.open_string_bonus
         else:
             cost += rest_factor * 0.22 * weights.shift_weight * a_prev
     elif a_prev is None and a_cur is not None:
+        prev_has_non_pm_open = any(not (n_o.palm_muted and s_o >= 1) for (s_o, _), n_o in zip(p_prev_v, p_prev_n))
         base_open_exit = (
-            -0.15 * weights.open_string_bonus
+            (-0.15 * weights.open_string_bonus if prev_has_non_pm_open else 0.0)
             if a_cur <= weights.open_position_max_fret
             else rest_factor * 0.22 * weights.shift_weight * a_cur
         )
@@ -1148,29 +1566,42 @@ def _transition_cost(
         else:
             cost += base_open_exit
 
-    # 3. String-skip penalty on adjacent single-note lines (including staccato 16th/8th-rest lines)
-    if rest_quarters <= 0.50 and len(prev_voicing) == 1 and len(cur_voicing) == 1:
-        s_prev, f_prev = prev_voicing[0]
-        s_cur, f_cur = cur_voicing[0]
+    # 3. String-skip penalty on adjacent single-note lines (including staccato 16th/8th-rest & funk-rake lines)
+    if rest_quarters <= 0.50 and len(p_prev_v) == 1 and len(p_cur_v) == 1:
+        s_prev, f_prev = p_prev_v[0]
+        s_cur, f_cur = p_cur_v[0]
         if (s_prev, f_prev) != (s_cur, f_cur):
             string_skip = max(0, abs(s_cur - s_prev) - 1)
             skip_scale = 1.0 if rest_quarters == 0.0 else 0.75
-            # Plucking an open bass/thumb pedal (`s <= 2, f == 0`) into an open-position treble note
-            # (`f <= open_position_max_fret`) uses thumb-to-finger PIMA right-hand motion with zero
-            # left-hand shift when unanchored or already anchored in open position.
+            # Plucking between an open string (`f == 0`) and an open-position note (`f <= open_position_max_fret`)
+            # in either direction uses thumb-to-finger PIMA right-hand motion with zero left-hand shift
+            # when unanchored or already anchored in open position (e.g. `E:3 -> open B:0` in open G).
             if (
                 not weights.is_bass_profile
-                and f_prev == 0
-                and s_prev <= 2
-                and 0 < f_cur <= weights.open_position_max_fret
+                and (
+                    (f_prev == 0 and 0 <= f_cur <= weights.open_position_max_fret)
+                    or (0 <= f_prev <= weights.open_position_max_fret and f_cur == 0)
+                )
                 and (carry_open_anchor is None or carry_open_anchor[0] <= weights.open_position_max_fret)
             ):
                 skip_scale *= 0.20
             cost += skip_scale * weights.string_skip_weight * string_skip
+            # On non-acoustic electric guitar & bass, chaining consecutive fast (`<= 0.50` qtr, 0-rest)
+            # open single notes across DIFFERENT strings (`D:0 -> G:0 -> D:0` or bass `A:0 -> D:0 -> G:0`)
+            # leaves un-damped open strings ringing into each other unless actively cross-muted.
+            if (
+                not weights.is_acoustic_profile
+                and rest_quarters == 0.0
+                and prev_duration_quarters <= 0.50
+                and f_prev == 0
+                and f_cur == 0
+                and s_prev != s_cur
+            ):
+                cost += 0.55
 
     # 3b. Unison-pitch string-hopping penalty: when consecutive beats (`rest_quarters <= 0.50`)
-    #     repeat an active pitch into a single-note beat (e.g. `[B:15B, e:15] -> [D5]` or `[D:14] -> [E4]`),
-    #     avoid jumping strings/frets on the exact same pitch mid-phrase purely to chase lower-neck bias.
+    #     repeat an active pitch into or out of a single-note beat (e.g. `[B:15b, e:15] <-> [D5b]`
+    #     or `[D:14] -> [E4]`), avoid jumping strings/frets on the exact same pitch mid-phrase.
     if rest_quarters <= 0.50 and len(p_cur_v) == 1 and p_cur_n:
         cur_m = p_cur_n[0].midi
         cur_sf = p_cur_v[0]
@@ -1184,6 +1615,22 @@ def _transition_cost(
                         and cur_sf[1] > 0
                     )
                     cost += 9.5 if is_direct_fretted_single_hop else (2.2 * (1.0 if rest_quarters == 0.0 else 0.75))
+                break
+    elif rest_quarters <= 0.50 and len(p_prev_v) == 1 and p_prev_n and len(p_cur_v) >= 2:
+        prev_m = p_prev_n[0].midi
+        prev_sf = p_prev_v[0]
+        prev_b = p_prev_n[0].has_bend
+        for cn, c_sf in zip(p_cur_n, p_cur_v):
+            if cn.midi == prev_m:
+                if c_sf != prev_sf:
+                    is_held_bend_hop = (
+                        rest_quarters == 0.0
+                        and prev_b
+                        and cn.has_bend
+                        and prev_sf[1] > 0
+                        and c_sf[1] > 0
+                    )
+                    cost += 9.5 if is_held_bend_hop else (2.2 * (1.0 if rest_quarters == 0.0 else 0.75))
                 break
 
     # 3c. Sequential (arpeggiated) same-fret adjacent oblique unison-bend collision:
@@ -1216,14 +1663,18 @@ def _transition_cost(
                 s_c, f_c = cur_voicing[j_c]
                 pn, cn = prev_notes[i_p], cur_notes[j_c]
                 if is_connected_slide:
-                    if (f_p == 0 or f_c == 0) and cn.midi != pn.midi:
+                    if (f_p == 0 or f_c == 0) and cn.midi != pn.midi and not (
+                        exempt_open_dive_slide and f_p > 0 and f_c == 0 and s_c == s_p
+                    ):
                         if len(legato_pairs) == 1 and (
                             tuning is None
                             or can_play_fretted_slide_on_any_string(
                                 pn, cn, tuning, capo=capo, max_fret=max_fret
                             )
                         ):
-                            cost += weights.hopo_slide_string_change_penalty
+                            # Strictly below cross-string broken slide penalty so Viterbi never
+                            # breaks a connected slide chain across strings to dodge fret 0.
+                            cost += max(18.0, weights.hopo_slide_string_change_penalty - 6.0)
                         elif f_p == 0:
                             cost += 2.5 if len(legato_pairs) == 1 else 0.5
                     if s_c != s_p:
@@ -1234,7 +1685,7 @@ def _transition_cost(
                         else:
                             can_slide_same = abs(cn.midi - pn.midi) <= 10
                         if can_slide_same:
-                            cost += weights.hopo_slide_string_change_penalty
+                            cost += weights.hopo_slide_string_change_penalty + 8.0
                 elif is_hopo:
                     eff_bass = weights.is_bass_profile or (
                         tuning is not None and is_bass_tuning_or_instrument(tuning)
@@ -1285,10 +1736,24 @@ def _transition_cost(
                 # (e.g. Drop-D `3-3 -> 4-4 -> x-0-0 -> 0-0`): avoid forcing an artificial `7-5` jump.
                 cost += rest_factor * 0.25 * weights.chord_string_set_change_weight
             else:
-                cost += rest_factor * weights.chord_string_set_change_weight
-                # Extra penalty if switching from a closed movable shape to an open-string shape mid-riff
                 prev_closed = all(f > 0 for _, f in p_prev_v)
                 cur_closed = all(f > 0 for _, f in p_cur_v)
+                same_index_adj_power = (
+                    prev_closed
+                    and cur_closed
+                    and len(prev_strings) == len(cur_strings)
+                    and len(prev_strings) in (2, 3)
+                    and (prev_strings[-1] - prev_strings[0]) == (len(prev_strings) - 1)
+                    and (cur_strings[-1] - cur_strings[0]) == (len(cur_strings) - 1)
+                    and abs(prev_strings[0] - cur_strings[0]) == 1
+                    and min(f for _, f in p_prev_v) == min(f for _, f in p_cur_v)
+                )
+                if same_index_adj_power:
+                    # Stationary index-finger step across adjacent string sets (e.g. `x-5-7 <-> x-x-5-7` `D5 <-> G5`)
+                    cost += rest_factor * 0.35 * weights.chord_string_set_change_weight
+                else:
+                    cost += rest_factor * weights.chord_string_set_change_weight
+                # Extra penalty if switching from a closed movable shape to an open-string shape mid-riff
                 if prev_closed != cur_closed:
                     cost += rest_factor * 0.8
 
@@ -1839,12 +2304,15 @@ def _resolve_bar_boundary_constraints(
     ext_first_ties: list[int] = []
     ext_last_ties: list[int] = []
 
+    first_pitched = [n for n in first_bt.notes if not n.muted]
+    last_pitched = [n for n in last_bt.notes if not n.muted]
+
     # 1. Entering cross-bar tie or cross-bar HOPO/slide at `first_t`
     prev_ctx_idx = first_t - 1
     if first_t > 0 and tied_pairs_list[first_t]:
         p = first_t - 1
         locked_sf: tuple[int, int] | None = None
-        tied_midi_f = first_bt.notes[0].midi if len(first_bt.notes) == 1 else None
+        tied_midi_f = first_pitched[0].midi if len(first_pitched) == 1 else None
         while p >= 0:
             bt_p, v_p, _ = active_items[p]
             p_pitched = [n for n in bt_p.notes if not n.muted]
@@ -1853,8 +2321,10 @@ def _resolve_bar_boundary_constraints(
                 break
             if len(p_pitched) != 1 or len(v_p) != 1:
                 pi, _ = tied_pairs_list[p + 1][0]
-                if pi < len(v_p):
-                    locked_sf = v_p[pi]
+                if pi < len(bt_p.notes) and not bt_p.notes[pi].muted:
+                    p_only_idx = sum(1 for k_i in range(pi) if not bt_p.notes[k_i].muted)
+                    if p_only_idx < len(v_p):
+                        locked_sf = v_p[p_only_idx]
                 break
             ext_first_ties.append(p)
             if p == 0 or not tied_pairs_list[p]:
@@ -1880,25 +2350,29 @@ def _resolve_bar_boundary_constraints(
             prev_ctx_idx = (min(ext_first_ties) - 1) if ext_first_ties else (first_t - 1)
     elif first_t > 0 and first_rq == 0.0:
         prev_bt, prev_v, _ = active_items[first_t - 1]
-        leg = _match_articulated_legato_pairs(prev_bt.notes, first_bt.notes)
-        if leg and len(first_bt.notes) == 1:
-            ip, _jc, is_h, is_s = leg[0]
-            if ip < len(prev_v):
-                s_p, f_p = prev_v[ip]
-                n0 = first_bt.notes[0]
-                min_f0 = 1 if n0.has_bend else 0
-                f_same = n0.midi - tuning[s_p] - capo
-                eff_b = is_bass_tuning_or_instrument(tuning)
-                if min_f0 <= f_same <= max_fret and (not is_h or is_reachable_hopo_span(f_p, f_same, is_bass=eff_b)):
-                    if is_h or (is_s and abs(f_same - f_p) <= 10):
-                        allowed_first = {(s_p, f_same)}
+        prev_pitched_f = [n for n in prev_bt.notes if not n.muted]
+        leg = _match_articulated_legato_pairs(prev_pitched_f, first_pitched)
+        if leg and len(first_pitched) in (1, 2):
+            allowed_f_acc: set[tuple[int, int]] = set()
+            eff_b = is_bass_tuning_or_instrument(tuning)
+            for ip, jc, is_h, is_s in leg:
+                if ip < len(prev_v) and jc < len(first_pitched):
+                    s_p, f_p = prev_v[ip]
+                    n0 = first_pitched[jc]
+                    min_f0 = 1 if n0.has_bend else 0
+                    f_same = n0.midi - tuning[s_p] - capo
+                    if min_f0 <= f_same <= max_fret and (not is_h or is_reachable_hopo_span(f_p, f_same, is_bass=eff_b)):
+                        if is_h or (is_s and abs(f_same - f_p) <= 10):
+                            allowed_f_acc.add((s_p, f_same))
+            if allowed_f_acc:
+                allowed_first = allowed_f_acc
 
     # 2. Exiting cross-bar tie or cross-bar HOPO/slide at `last_t`
     next_ctx_idx = last_t + 1
     if last_t + 1 < n_beats and tied_pairs_list[last_t + 1]:
         q = last_t + 1
         locked_sf_l: tuple[int, int] | None = None
-        tied_midi_l = last_bt.notes[0].midi if len(last_bt.notes) == 1 else None
+        tied_midi_l = last_pitched[0].midi if len(last_pitched) == 1 else None
         while q < n_beats:
             bt_q, v_q, _ = active_items[q]
             q_pitched = [n for n in bt_q.notes if not n.muted]
@@ -1907,8 +2381,10 @@ def _resolve_bar_boundary_constraints(
                 break
             if len(q_pitched) != 1 or len(v_q) != 1:
                 _pi, cj = tied_pairs_list[q][0]
-                if cj < len(v_q):
-                    locked_sf_l = v_q[cj]
+                if cj < len(bt_q.notes) and not bt_q.notes[cj].muted:
+                    q_only_idx = sum(1 for k_i in range(cj) if not bt_q.notes[k_i].muted)
+                    if q_only_idx < len(v_q):
+                        locked_sf_l = v_q[q_only_idx]
                 break
             ext_last_ties.append(q)
             if q + 1 >= n_beats or not tied_pairs_list[q + 1]:
@@ -1932,18 +2408,22 @@ def _resolve_bar_boundary_constraints(
             next_ctx_idx = (max(ext_last_ties) + 1) if ext_last_ties else (last_t + 1)
     elif last_t + 1 < n_beats and active_items[last_t + 1][2] == 0.0:
         next_bt, next_v, _ = active_items[last_t + 1]
-        leg = _match_articulated_legato_pairs(last_bt.notes, next_bt.notes)
-        if leg and len(last_bt.notes) == 1:
-            _ip, jc, is_h, is_s = leg[0]
-            if jc < len(next_v):
-                s_n, f_n = next_v[jc]
-                nl = last_bt.notes[0]
-                min_fl = 1 if nl.has_bend else 0
-                f_same = nl.midi - tuning[s_n] - capo
-                eff_b = is_bass_tuning_or_instrument(tuning)
-                if min_fl <= f_same <= max_fret and (not is_h or is_reachable_hopo_span(f_same, f_n, is_bass=eff_b)):
-                    if is_h or (is_s and abs(f_n - f_same) <= 10):
-                        allowed_last = {(s_n, f_same)}
+        next_pitched_l = [n for n in next_bt.notes if not n.muted]
+        leg = _match_articulated_legato_pairs(last_pitched, next_pitched_l)
+        if leg and len(last_pitched) in (1, 2):
+            allowed_l_acc: set[tuple[int, int]] = set()
+            eff_b = is_bass_tuning_or_instrument(tuning)
+            for ip, jc, is_h, is_s in leg:
+                if jc < len(next_v) and ip < len(last_pitched):
+                    s_n, f_n = next_v[jc]
+                    nl = last_pitched[ip]
+                    min_fl = 1 if nl.has_bend else 0
+                    f_same = nl.midi - tuning[s_n] - capo
+                    if min_fl <= f_same <= max_fret and (not is_h or is_reachable_hopo_span(f_same, f_n, is_bass=eff_b)):
+                        if is_h or (is_s and abs(f_n - f_same) <= 10):
+                            allowed_l_acc.add((s_n, f_same))
+            if allowed_l_acc:
+                allowed_last = allowed_l_acc
 
     prev_anc: float | None = None
     if prev_ctx_idx >= 0 and active_items[prev_ctx_idx + 1][2] < 8.0:
@@ -1987,44 +2467,254 @@ def _find_single_bar_box_solution(
     """
     if len(bar_beats) < 3:
         return None
-    notes: list[NoteRecord] = []
-    cur_sfs: list[tuple[int, int]] = []
+    beat_notes: list[list[NoteRecord]] = []
+    beat_cur_sfs: list[Voicing] = []
     rests: list[float] = []
+    muted_counts: list[int] = []
+    realizable_single_by_beat: list[set[tuple[int, int]] | None] = []
+    realizable_dyad_by_beat: list[set[tuple[tuple[int, int], tuple[int, int]]] | None] = []
+    single_beat_cnt = 0
+    dyad_beat_cnt = 0
     for bt, v, rq in bar_beats:
-        if len(bt.notes) != 1 or bt.notes[0].muted or len(v) != 1:
+        p_ns_b = [n for n in bt.notes if not n.muted]
+        p_v_b = v if len(v) == len(p_ns_b) else pitched_voicing_and_notes(v, bt.notes)[0]
+        if len(p_ns_b) not in (1, 2) or len(p_v_b) != len(p_ns_b):
             return None
-        n0 = bt.notes[0]
-        if n0.slide_flags is not None and (n0.slide_flags & 0b11):
+        if any(nx.slide_flags is not None and (nx.slide_flags & 0b11) for nx in p_ns_b):
             return None
-        notes.append(n0)
-        cur_sfs.append(v[0])
+        m_cnt = len(bt.notes) - len(p_ns_b)
+        if len(p_ns_b) == 1:
+            single_beat_cnt += 1
+            if m_cnt > 0:
+                cands_b, _ = enumerate_beat_voicings(
+                    bt.notes, tuning=tuning, capo=capo, max_fret=max_fret, max_span=max_span
+                )
+                p_idx_in_bt = next(i_n for i_n, n_x in enumerate(bt.notes) if not n_x.muted)
+                realizable_single_by_beat.append({cv_b[p_idx_in_bt] for cv_b in cands_b})
+            else:
+                realizable_single_by_beat.append(None)
+            realizable_dyad_by_beat.append(None)
+        else:
+            dyad_beat_cnt += 1
+            na, nb = p_ns_b[0], p_ns_b[1]
+            if na.midi == nb.midi or any(
+                nx.has_bend
+                or nx.tie_origin
+                or nx.tie_destination
+                or nx.hopo_origin
+                or nx.hopo_destination
+                or bool(nx.slide_flags and (nx.slide_flags & 0b11))
+                for nx in p_ns_b
+            ):
+                return None
+            cands_d, fb_d = enumerate_beat_voicings(
+                bt.notes, tuning=tuning, capo=capo, max_fret=max_fret, max_span=max_span
+            )
+            if fb_d:
+                return None
+            p_idxs_d = [i_n for i_n, n_x in enumerate(bt.notes) if not n_x.muted]
+            m_idxs_d = [i_n for i_n, n_x in enumerate(bt.notes) if n_x.muted]
+            valid_pairs: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+            is_funk_d = (not weights.is_bass_profile) and m_cnt >= 2
+            top_s_d = max(0, len(tuning) - 1)
+            for cv_d in cands_d:
+                sf0, sf1 = cv_d[p_idxs_d[0]], cv_d[p_idxs_d[1]]
+                if is_funk_d and ((sf0[1] == 0 and sf0[0] >= 3) or (sf1[1] == 0 and sf1[0] >= 3)):
+                    continue
+                pair_v = (sf0, sf1)
+                non_open_d = [f_d for _, f_d in pair_v if f_d > 0]
+                span_d = (max(non_open_d) - min(non_open_d)) if len(non_open_d) >= 2 else 0
+                if span_d > max_span:
+                    continue
+                if (
+                    len(non_open_d) == 2
+                    and min(non_open_d) <= 2
+                    and span_d >= 4
+                    and not is_blues_shuffle_sixth_voicing(pair_v, p_ns_b, is_bass=weights.is_bass_profile)
+                ):
+                    continue
+                gap_d = abs(sf1[0] - sf0[0]) - 1
+                if gap_d >= 2 and not is_compact_shell_voicing(pair_v, p_ns_b, tuning=tuning, capo=capo):
+                    continue
+                if is_unmutable_open_skip_chord(pair_v, p_ns_b):
+                    continue
+                if (
+                    gap_d >= 1
+                    and abs(na.midi - nb.midi) <= 7
+                    and not is_open_chord_damped_fifth_dyad(
+                        pair_v, p_ns_b, is_bass=weights.is_bass_profile, is_acoustic=weights.is_acoustic_profile
+                    )
+                ):
+                    continue
+                if len(non_open_d) == 2:
+                    (s_lo_d, f_lo_d), (s_hi_d, f_hi_d) = sorted(pair_v)
+                    if (
+                        (s_hi_d - s_lo_d) >= 2
+                        and (f_lo_d - f_hi_d) >= 2
+                        and not ((s_hi_d - s_lo_d) == 2 and (f_lo_d - f_hi_d) == 2)
+                        and not is_upper_f_shape_inversion(s_lo_d, f_lo_d, f_hi_d, span_d)
+                    ):
+                        continue
+                if m_idxs_d and gap_d >= 1:
+                    p_s_min_d = min(sf0[0], sf1[0])
+                    p_s_max_d = max(sf0[0], sf1[0])
+                    m_strings_d = {cv_d[i_m][0] for i_m in m_idxs_d}
+                    uncovered_d = [
+                        s_mid
+                        for s_mid in range(p_s_min_d + 1, p_s_max_d)
+                        if s_mid not in m_strings_d
+                    ]
+                    if uncovered_d and any(
+                        not (p_s_min_d < cv_d[i_m][0] < p_s_max_d)
+                        and any(0 <= (bt.notes[i_m].midi - tuning[s_mid] - capo) <= max_fret for s_mid in uncovered_d)
+                        for i_m in m_idxs_d
+                    ):
+                        continue
+                if (
+                    any(f_d == 0 for _, f_d in pair_v)
+                    and non_open_d
+                    and max(non_open_d) > weights.open_position_max_fret
+                    and not is_open_bass_pedal_voicing(pair_v)
+                    and not is_open_string_unison_dyad(pair_v, p_ns_b)
+                ):
+                    continue
+                if weights.is_acoustic_profile and non_open_d and (max(non_open_d) + capo) >= 15:
+                    continue
+                if (
+                    not weights.is_bass_profile
+                    and max(sf0[0], sf1[0]) < top_s_d
+                    and abs(sf0[0] - sf1[0]) == 1
+                    and len(non_open_d) == 2
+                    and (min(non_open_d) + capo) >= 18
+                ):
+                    continue
+                valid_pairs.add(pair_v)
+            if not valid_pairs:
+                return None
+            realizable_single_by_beat.append(None)
+            realizable_dyad_by_beat.append(valid_pairs)
+        beat_notes.append(p_ns_b)
+        beat_cur_sfs.append(p_v_b)
         rests.append(rq)
+        muted_counts.append(m_cnt)
 
+    distinct_bar_midis = {nx.midi for p_ns_b in beat_notes for nx in p_ns_b}
+    if (
+        (dyad_beat_cnt > 2 and len(distinct_bar_midis) > 3)
+        or (dyad_beat_cnt <= 2 and single_beat_cnt < max(3, 2 * dyad_beat_cnt))
+        or (dyad_beat_cnt > 2 and len(beat_notes) < 4)
+    ):
+        return None
+
+    k_len = len(beat_notes)
     by_midi: dict[int, set[tuple[int, int]]] = defaultdict(set)
-    for n0, (s0, f0) in zip(notes, cur_sfs):
-        if f0 > 0:
-            by_midi[n0.midi].add((s0, f0))
+    open_occ_by_midi: dict[int, list[tuple[int, tuple[int, int], bool]]] = defaultdict(list)
+    fretted_occ_by_midi: dict[int, list[tuple[int, tuple[int, int]]]] = defaultdict(list)
+    for b_pos_i, (p_ns_b, p_v_b) in enumerate(zip(beat_notes, beat_cur_sfs)):
+        for n_x, (s0, f0) in zip(p_ns_b, p_v_b):
+            if f0 > 0:
+                by_midi[n_x.midi].add((s0, f0))
+                fretted_occ_by_midi[n_x.midi].append((b_pos_i, (s0, f0)))
+            else:
+                has_hopo_tie = bool(
+                    n_x.hopo_origin or n_x.hopo_destination or n_x.tie_origin or n_x.tie_destination
+                )
+                open_occ_by_midi[n_x.midi].append((b_pos_i, (s0, 0), has_hopo_tie))
+
     drifted = [
         (m, sorted(sfs))
         for m, sfs in sorted(by_midi.items())
         if len(sfs) >= 2 and (max(f for _, f in sfs) - min(f for _, f in sfs)) >= 4
     ]
+    if not drifted and k_len >= 4:
+        for m_u in sorted(open_occ_by_midi.keys()):
+            f_occs = fretted_occ_by_midi.get(m_u, [])
+            if not f_occs:
+                continue
+            max_fu = max(sf_u[1] for _, sf_u in f_occs)
+            if max_fu < 5:
+                continue
+            min_open_drift_str = 2 if weights.is_bass_profile else 3
+            o_occs = [it for it in open_occ_by_midi[m_u] if not it[2] and it[1][0] >= min_open_drift_str]
+            if not o_occs:
+                continue
+            f_positions = [idx_u for idx_u, sf_u in f_occs if sf_u[1] >= 5]
+            if not f_positions:
+                continue
+            min_f_pos, max_f_pos = min(f_positions), max(f_positions)
+            is_sandwiched = any(min_f_pos < idx_o < max_f_pos for idx_o, _, _ in o_occs)
+            has_6f_adj_jump = any(
+                (idx_o > 0 and max((f_adj for _, f_adj in beat_cur_sfs[idx_o - 1]), default=0) >= 6)
+                or ((idx_o + 1) < k_len and max((f_adj for _, f_adj in beat_cur_sfs[idx_o + 1]), default=0) >= 6)
+                for idx_o, _, _ in o_occs
+            )
+            if max_fu >= 7 or is_sandwiched or has_6f_adj_jump:
+                all_sfs_u = sorted({sf_u for _, sf_u in f_occs} | {sf_o for _, sf_o, _ in o_occs})
+                drifted.append((m_u, all_sfs_u))
 
-    k_len = len(notes)
     is_single_string_crawl = False
+    is_open_trill_bounce = False
     cur_intra_travel = 0.0
     if not drifted:
-        if k_len >= 5 and all(f > 0 for _, f in cur_sfs) and len({s for s, _ in cur_sfs}) == 1:
-            cur_frets = [f for _, f in cur_sfs]
-            crawl_min_span = 5 if (weights.is_bass_profile and min(cur_frets) < 5) else 6
-            if (max(cur_frets) - min(cur_frets)) >= crawl_min_span:
-                steps = [cur_frets[i + 1] - cur_frets[i] for i in range(k_len - 1) if cur_frets[i + 1] != cur_frets[i]]
-                has_up = any(d > 0 for d in steps)
-                has_down = any(d < 0 for d in steps)
-                if has_up and has_down:
-                    is_single_string_crawl = True
-                    cur_intra_travel = float(sum(abs(d) for d in steps))
-        if not is_single_string_crawl:
+        if dyad_beat_cnt == 0 and k_len >= 5:
+            cur_sfs_only = [v_b[0] for v_b in beat_cur_sfs]
+            if all(f > 0 for _, f in cur_sfs_only) and len({s for s, _ in cur_sfs_only}) == 1:
+                cur_frets = [f for _, f in cur_sfs_only]
+                crawl_min_span = 5 if (weights.is_bass_profile and min(cur_frets) < 5) else 6
+                if (max(cur_frets) - min(cur_frets)) >= crawl_min_span:
+                    steps = [cur_frets[i + 1] - cur_frets[i] for i in range(k_len - 1) if cur_frets[i + 1] != cur_frets[i]]
+                    has_up = any(d > 0 for d in steps)
+                    has_down = any(d < 0 for d in steps)
+                    if has_up and has_down:
+                        is_single_string_crawl = True
+                        cur_intra_travel = float(sum(abs(d) for d in steps))
+            elif (
+                not weights.is_bass_profile
+                and k_len >= 8
+                and all(rq_t == 0.0 for rq_t in rests[1:])
+                and any(f == 0 and s >= 3 for s, f in cur_sfs_only)
+            ):
+                # Detect fast 0-rest single-string open-HOPO trill position bounces
+                # (e.g. `e:0h2p0... -> e:5h7p5... -> e:0h2p0...`) when all notes fit a single stationary fretted box.
+                fretted_seq = [f for _, f in cur_sfs_only if f > 0]
+                if fretted_seq and min(fretted_seq) <= 3 and max(fretted_seq) >= 5:
+                    f_jumps = [
+                        fretted_seq[i + 1] - fretted_seq[i]
+                        for i in range(len(fretted_seq) - 1)
+                        if abs(fretted_seq[i + 1] - fretted_seq[i]) >= 3
+                    ]
+                    if len(f_jumps) >= 2 and any(d > 0 for d in f_jumps) and any(d < 0 for d in f_jumps):
+                        is_open_trill_bounce = True
+                        cur_intra_travel = float(
+                            sum(abs(fretted_seq[i + 1] - fretted_seq[i]) for i in range(len(fretted_seq) - 1))
+                        )
+        if not is_single_string_crawl and not is_open_trill_bounce and dyad_beat_cnt == 0 and k_len >= 4:
+            cur_sfs_only = [v_b[0] for v_b in beat_cur_sfs]
+            # Detect same-string open-to-high-fret (`0 <-> >=7`) un-articulated ping-pong
+            # (e.g. Bass `G:0 -> G:7 -> G:0` instead of `D:5 -> G:7 -> D:5` inside a `3..7` box).
+            for idx_b in range(1, k_len - 1):
+                (s_a, f_a), (s_b, f_b), (s_c, f_c) = (
+                    cur_sfs_only[idx_b - 1],
+                    cur_sfs_only[idx_b],
+                    cur_sfs_only[idx_b + 1],
+                )
+                n_a, n_b, n_c = (
+                    beat_notes[idx_b - 1][0],
+                    beat_notes[idx_b][0],
+                    beat_notes[idx_b + 1][0],
+                )
+                if any(
+                    nx.hopo_origin or nx.hopo_destination or nx.tie_origin or nx.tie_destination
+                    for nx in (n_a, n_b, n_c)
+                ):
+                    continue
+                is_0_hi_0 = s_a == s_b == s_c and f_a == 0 and f_b >= 7 and f_c == 0
+                is_hi_0_hi = s_a == s_b == s_c and f_a >= 7 and f_b == 0 and f_c >= 7
+                if is_0_hi_0 or is_hi_0_hi:
+                    is_open_trill_bounce = True
+                    cur_intra_travel = float(max(f_a, f_b, f_c) * 2)
+                    break
+        if not is_single_string_crawl and not is_open_trill_bounce:
             return None
 
     eff_first_sfs = (
@@ -2040,148 +2730,280 @@ def _find_single_bar_box_solution(
     eff_span = min(max_span, 3) if is_single_string_crawl else max_span
 
     best_total = math.inf
-    best_path: list[tuple[int, int]] | None = None
+    best_path: list[Voicing] | None = None
 
     max_box_lo = max(1, max_fret - eff_span)
     crawl_hi_pad = 3 if weights.is_bass_profile else 1
-    crawl_max_hi = (max(f for _, f in cur_sfs) + crawl_hi_pad) if is_single_string_crawl else max_fret
+    all_cur_frets = [f_x for v_b in beat_cur_sfs for _, f_x in v_b]
+    crawl_max_hi = (max(all_cur_frets) + crawl_hi_pad) if is_single_string_crawl else max_fret
     for box_lo in range(1, max_box_lo + 1):
         box_hi = min(max_fret, box_lo + eff_span)
         if box_hi > crawl_max_hi:
             continue
-        allow_open = (box_lo <= 2) and not is_single_string_crawl
+        allow_open = (box_lo <= 2) and not is_single_string_crawl and not is_open_trill_bounce
 
         # Enumerate per-MIDI options inside `[box_lo .. box_hi]` so identical pitches stay consistent
-        per_beat_opts: list[list[tuple[int, int]]] = []
+        distinct_midis = sorted({n_x.midi for p_ns_b in beat_notes for n_x in p_ns_b})
+        common_by_midi: dict[int, set[tuple[int, int]] | None] = {m: None for m in distinct_midis}
         possible = True
-        for idx, n0 in enumerate(notes):
-            min_f = 1 if n0.has_bend else 0
-            opts = [
-                (si, n0.midi - open_m - capo)
-                for si, open_m in enumerate(tuning)
-                if min_f <= (n0.midi - open_m - capo) <= max_fret
-                and (
-                    box_lo <= (n0.midi - open_m - capo) <= box_hi
-                    or (
-                        not is_single_string_crawl
-                        and (allow_open or si <= 2)
-                        and (n0.midi - open_m - capo) == 0
-                    )
+        for idx, p_ns_b in enumerate(beat_notes):
+            is_funk_rake_bt = (not weights.is_bass_profile) and muted_counts[idx] >= 2
+            r_single = realizable_single_by_beat[idx]
+            r_dyad = realizable_dyad_by_beat[idx]
+            for pos_in_bt, n0 in enumerate(p_ns_b):
+                has_unconn_slide = n0.slide_flags is not None and (n0.slide_flags & 0b111100) != 0
+                has_fretted_for_slide = has_unconn_slide and any(
+                    1 <= (n0.midi - om_chk - capo) <= max_fret for om_chk in tuning
                 )
-            ]
-            if idx == 0 and eff_first_sfs is not None:
-                opts = [sf for sf in opts if sf in eff_first_sfs]
-            if idx == k_len - 1 and eff_last_sfs is not None:
-                opts = [sf for sf in opts if sf in eff_last_sfs]
-            if not opts:
-                possible = False
+                min_f = 1 if (n0.has_bend or has_fretted_for_slide) else 0
+                opts = [
+                    (si, n0.midi - open_m - capo)
+                    for si, open_m in enumerate(tuning)
+                    if min_f <= (n0.midi - open_m - capo) <= max_fret
+                    and not (is_funk_rake_bt and si >= 3 and (n0.midi - open_m - capo) == 0)
+                    and (
+                        box_lo <= (n0.midi - open_m - capo) <= box_hi
+                        or (
+                            not is_single_string_crawl
+                            and not is_open_trill_bounce
+                            and (allow_open or si <= 2)
+                            and (n0.midi - open_m - capo) == 0
+                        )
+                    )
+                ]
+                if r_single is not None:
+                    opts = [sf for sf in opts if sf in r_single]
+                elif r_dyad is not None:
+                    opts = [sf for sf in opts if any(pair[pos_in_bt] == sf for pair in r_dyad)]
+                if idx == 0 and eff_first_sfs is not None:
+                    matching_f = {
+                        sf_ef
+                        for sf_ef in eff_first_sfs
+                        if 0 <= sf_ef[0] < len(tuning) and (tuning[sf_ef[0]] + sf_ef[1] + capo) == n0.midi
+                    }
+                    if matching_f or len(p_ns_b) == 1:
+                        opts = [sf for sf in opts if sf in (matching_f or eff_first_sfs)]
+                if idx == k_len - 1 and eff_last_sfs is not None:
+                    matching_l = {
+                        sf_el
+                        for sf_el in eff_last_sfs
+                        if 0 <= sf_el[0] < len(tuning) and (tuning[sf_el[0]] + sf_el[1] + capo) == n0.midi
+                    }
+                    if matching_l or len(p_ns_b) == 1:
+                        opts = [sf for sf in opts if sf in (matching_l or eff_last_sfs)]
+                if not opts:
+                    possible = False
+                    break
+                s_opts = set(opts)
+                prev_common = common_by_midi[n0.midi]
+                common_by_midi[n0.midi] = s_opts if prev_common is None else (prev_common & s_opts)
+                if not common_by_midi[n0.midi]:
+                    possible = False
+                    break
+            if not possible:
                 break
-            per_beat_opts.append(opts)
         if not possible:
             continue
 
-        # Mini-DP across the bar's beats enforcing tie locks, reachable single-string HOPOs,
-        # and consistent 1-position-per-pitch selection inside the box.
-        distinct_midis = sorted({n0.midi for n0 in notes})
         midi_opts: list[list[tuple[int, int]]] = []
         for m in distinct_midis:
-            common: set[tuple[int, int]] | None = None
-            for idx, n0 in enumerate(notes):
-                if n0.midi == m:
-                    s_opts = set(per_beat_opts[idx])
-                    common = s_opts if common is None else (common & s_opts)
-            if not common:
+            cm = common_by_midi[m]
+            if not cm:
                 possible = False
                 break
-            midi_opts.append(sorted(common))
+            midi_opts.append(sorted(cm))
         if not possible:
             continue
+
+        cur_first_anc = voicing_anchor(beat_cur_sfs[0])
+        cur_last_anc = voicing_anchor(beat_cur_sfs[-1])
+        prev_rq0 = rests[0] if rests else 0.0
+        cur_has_prev_jump = (
+            prev_anchor is not None
+            and prev_rq0 < 4.0
+            and cur_first_anc is not None
+            and abs(cur_first_anc - prev_anchor) >= 7.0
+        )
+        cur_has_next_jump = (
+            next_anchor is not None
+            and next_rest_q < 4.0
+            and cur_last_anc is not None
+            and abs(next_anchor - cur_last_anc) >= 7.0
+        )
 
         chosen_map: dict[int, tuple[int, int]] = {}
 
-        def score_assignment() -> tuple[float, list[tuple[int, int]]] | None:
-            path = [chosen_map[n0.midi] for n0 in notes]
-            if is_single_string_crawl and len({s for s, _ in path}) < 2:
+        def score_assignment() -> tuple[float, list[Voicing]] | None:
+            path: list[Voicing] = [tuple(chosen_map[nx.midi] for nx in p_ns_b) for p_ns_b in beat_notes]
+            for idx_d, r_dyad in enumerate(realizable_dyad_by_beat):
+                if r_dyad is not None and (path[idx_d][0], path[idx_d][1]) not in r_dyad:
+                    return None
+            if (is_single_string_crawl or is_open_trill_bounce) and len({v_b[0][0] for v_b in path}) < 2:
+                return None
+            p_first_anc = voicing_anchor(path[0])
+            p_last_anc = voicing_anchor(path[-1])
+            if (
+                not cur_has_prev_jump
+                and prev_anchor is not None
+                and prev_rq0 < 4.0
+                and p_first_anc is not None
+                and abs(p_first_anc - prev_anchor) >= 7.0
+            ):
+                return None
+            if (
+                not cur_has_next_jump
+                and next_anchor is not None
+                and next_rest_q < 4.0
+                and p_last_anc is not None
+                and abs(next_anchor - p_last_anc) >= 7.0
+            ):
                 return None
             c = 0.0
             intra_tr = 0.0
-            non_open_f = [f for _, f in path if f > 0]
+            non_open_f = [f for v_b in path for _, f in v_b if f > 0]
+            if non_open_f and max(non_open_f) > weights.open_position_max_fret:
+                # Never mix open treble strings (`s >= 3, f == 0`) or same-string `0 <-> >=5` leaps inside a >=5th-fret box
+                used_fretted_strings = {s_x for v_b in path for s_x, f_x in v_b if f_x >= 5}
+                for v_b in path:
+                    for s_x, f_x in v_b:
+                        if f_x == 0 and (s_x >= 3 or s_x in used_fretted_strings):
+                            return None
+            top_cutaway_box_midi = (max(tuning) + 17) if tuning else 81
+            bar_fits_below_cutaway = max(nx.midi for p_ns_b in beat_notes for nx in p_ns_b) <= top_cutaway_box_midi
+            if (
+                not weights.is_bass_profile
+                and bar_fits_below_cutaway
+                and sum(1 for v_b in path for s_x, f_x in v_b if s_x == 3 and (f_x + capo) >= 21) >= 2
+            ):
+                return None
+            if (
+                prev_single_midi_sf is not None
+                and len(beat_notes[0]) == 1
+                and beat_notes[0][0].midi == prev_single_midi_sf[0]
+                and path[0][0][1] > 0
+                and path[0][0] != prev_single_midi_sf[1]
+            ):
+                return None
+            if (
+                next_single_midi_sf is not None
+                and len(beat_notes[-1]) == 1
+                and beat_notes[-1][0].midi == next_single_midi_sf[0]
+                and path[-1][0][1] > 0
+                and path[-1][0] != next_single_midi_sf[1]
+            ):
+                return None
+            neck_scale = min(4.0, float(k_len)) / float(k_len)
+            prev_anc_bt: float | None = None
             for idx in range(k_len):
-                s_i, f_i = path[idx]
-                if f_i == 0 and box_lo > 2:
-                    c += 2.5
-                if f_i > weights.high_neck_start_fret:
-                    c += weights.high_neck_weight * (f_i - weights.high_neck_start_fret)
-                if f_i > 12:
-                    c += weights.above_12_weight * (f_i - 12)
-                if weights.low_string_mud_weight > 0.0:
-                    if s_i == 0 and f_i >= 10:
-                        c += weights.low_string_mud_weight * (f_i - 9)
-                    elif s_i == 1 and f_i >= 12:
-                        c += weights.low_string_mud_weight * (f_i - 11)
-                elif not weights.is_bass_profile:
-                    if s_i == 0 and f_i >= 14:
-                        c += 0.45 * (f_i - 13)
-                    elif s_i == 1 and f_i >= 15:
-                        c += 0.45 * (f_i - 14)
-                    elif s_i == 2 and f_i >= 18:
-                        c += 0.35 * (f_i - 17)
-                if notes[idx].has_bend:
-                    if is_stiff_low_fret_single_bend(
-                        s_i, f_i, notes[idx].bend_semitones, is_bass=weights.is_bass_profile
-                    ):
-                        has_clean_bend = any(
-                            1 <= (notes[idx].midi - open_m - capo) <= max_fret
-                            and not is_stiff_low_fret_single_bend(
-                                si_alt,
-                                notes[idx].midi - open_m - capo,
-                                notes[idx].bend_semitones,
-                                is_bass=weights.is_bass_profile,
-                            )
-                            for si_alt, open_m in enumerate(tuning)
-                        )
-                        if has_clean_bend:
-                            return None
-                        c += 11.0 * weights.bend_nut_proximity_cost
-                    elif f_i == 1:
-                        c += weights.bend_nut_proximity_cost
+                v_i = path[idx]
+                ns_i = beat_notes[idx]
+                for (s_i, f_i), n_cur in zip(v_i, ns_i):
+                    eff_ns = neck_scale if (f_i + capo) <= 15 else 1.0
+                    if f_i == 0 and box_lo > 2:
+                        c += 2.5
+                    if f_i > weights.high_neck_start_fret:
+                        c += eff_ns * weights.high_neck_weight * (f_i - weights.high_neck_start_fret)
+                    if f_i > 12:
+                        c += eff_ns * weights.above_12_weight * (f_i - 12)
+                    if weights.low_string_mud_weight > 0.0:
+                        if s_i == 0 and f_i >= 10:
+                            c += weights.low_string_mud_weight * (f_i - 9)
+                        elif s_i == 1 and f_i >= 12:
+                            c += weights.low_string_mud_weight * (f_i - 11)
+                    elif weights.is_acoustic_profile:
+                        phys_box_f = (f_i + capo) if f_i > 0 else 0
+                        if s_i == 0 and phys_box_f >= 12:
+                            c += 2.2 + 0.55 * (phys_box_f - 12)
+                        elif s_i == 1 and phys_box_f >= 13:
+                            c += 2.2 + 0.55 * (phys_box_f - 13)
+                        elif s_i == 2 and phys_box_f >= 15:
+                            c += 2.0 + 0.50 * (phys_box_f - 15)
+                        elif phys_box_f >= 16:
+                            c += 1.6 + 0.65 * (phys_box_f - 15)
                     elif not weights.is_bass_profile:
-                        if s_i == 5 and 2 <= f_i <= 5:
-                            c += (1.35 if f_i == 2 else 0.85) * weights.bend_nut_proximity_cost
-                        elif s_i == 4 and 2 <= f_i <= 3:
-                            c += (1.15 if f_i == 2 else 0.75) * weights.bend_nut_proximity_cost
-                        elif s_i == 3 and f_i == 2:
-                            c += 0.85 * weights.bend_nut_proximity_cost
-                if idx > 0:
-                    s_p, f_p = path[idx - 1]
-                    pn, cn = notes[idx - 1], notes[idx]
-                    rq = rests[idx]
-                    if rq == 0.0 and pn.tie_origin and cn.tie_destination and pn.midi == cn.midi:
-                        if (s_p, f_p) != (s_i, f_i):
-                            return None
-                    if rq == 0.0 and pn.hopo_origin and cn.hopo_destination:
-                        eff_b_box = weights.is_bass_profile or is_bass_tuning_or_instrument(tuning)
-                        if s_p != s_i or not is_reachable_hopo_span(f_p, f_i, is_bass=eff_b_box):
-                            return None
-                    if (s_p, f_p) != (s_i, f_i):
-                        if (
-                            not weights.is_bass_profile
-                            and rq <= 0.25
-                            and f_p > 0
-                            and f_p == f_i
-                            and pn.has_bend != cn.has_bend
+                        if s_i == 0 and f_i >= 14:
+                            c += 0.45 * (f_i - 13)
+                        elif s_i == 1 and f_i >= 15:
+                            c += 0.45 * (f_i - 14)
+                        elif s_i == 2 and f_i >= 18:
+                            c += 0.35 * (f_i - 17)
+                        elif s_i == 3 and (f_i + capo) >= 20:
+                            c += 0.85 * ((f_i + capo) - 19)
+                        elif s_i == 4 and (f_i + capo) >= 21:
+                            c += 0.55 * ((f_i + capo) - 20)
+                    if n_cur.has_bend:
+                        if is_stiff_low_fret_single_bend(
+                            s_i, f_i, n_cur.bend_semitones, is_bass=weights.is_bass_profile
                         ):
-                            sb_box = s_p if pn.has_bend else s_i
-                            sh_box = s_i if pn.has_bend else s_p
-                            if sh_box == sb_box + 1 and sb_box >= 1 and (f_p <= 4 or sb_box <= 2):
-                                c += 6.5 * weights.bend_nut_proximity_cost
-                        skip = max(0, abs(s_i - s_p) - 1)
-                        c += weights.string_skip_weight * skip
-                        if f_p > 0 and f_i > 0:
-                            df = abs(f_i - f_p)
-                            intra_tr += df
-                            c += 0.35 * df
-            if is_single_string_crawl and intra_tr > cur_intra_travel + 1e-6:
+                            has_clean_bend = any(
+                                1 <= (n_cur.midi - open_m - capo) <= max_fret
+                                and not is_stiff_low_fret_single_bend(
+                                    si_alt,
+                                    n_cur.midi - open_m - capo,
+                                    n_cur.bend_semitones,
+                                    is_bass=weights.is_bass_profile,
+                                )
+                                for si_alt, open_m in enumerate(tuning)
+                            )
+                            if has_clean_bend:
+                                return None
+                            c += 11.0 * weights.bend_nut_proximity_cost
+                        elif f_i == 1:
+                            c += weights.bend_nut_proximity_cost
+                        elif not weights.is_bass_profile:
+                            if s_i == 5 and 2 <= f_i <= 5:
+                                c += (1.35 if f_i == 2 else 0.85) * weights.bend_nut_proximity_cost
+                            elif s_i == 4 and 2 <= f_i <= 3:
+                                c += (1.15 if f_i == 2 else 0.75) * weights.bend_nut_proximity_cost
+                            elif s_i == 3 and f_i == 2:
+                                c += 0.85 * weights.bend_nut_proximity_cost
+                cur_anc_bt = voicing_anchor(v_i)
+                if idx > 0:
+                    v_p = path[idx - 1]
+                    ns_p = beat_notes[idx - 1]
+                    rq = rests[idx]
+                    if len(v_p) == 1 and len(v_i) == 1:
+                        s_p, f_p = v_p[0]
+                        s_i, f_i = v_i[0]
+                        pn, cn = ns_p[0], ns_i[0]
+                        if rq == 0.0 and pn.tie_origin and cn.tie_destination and pn.midi == cn.midi:
+                            if (s_p, f_p) != (s_i, f_i):
+                                return None
+                        if rq == 0.0 and pn.hopo_origin and cn.hopo_destination:
+                            eff_b_box = weights.is_bass_profile or is_bass_tuning_or_instrument(tuning)
+                            if s_p != s_i or not is_reachable_hopo_span(f_p, f_i, is_bass=eff_b_box):
+                                return None
+                        if (s_p, f_p) != (s_i, f_i):
+                            if (
+                                not weights.is_bass_profile
+                                and rq <= 0.25
+                                and f_p > 0
+                                and f_p == f_i
+                                and pn.has_bend != cn.has_bend
+                            ):
+                                sb_box = s_p if pn.has_bend else s_i
+                                sh_box = s_i if pn.has_bend else s_p
+                                if sh_box == sb_box + 1 and sb_box >= 1 and (f_p <= 4 or sb_box <= 2):
+                                    return None
+                            skip = max(0, abs(s_i - s_p) - 1)
+                            c += weights.string_skip_weight * skip
+                            if f_p > 0 and f_i > 0:
+                                df = abs(f_i - f_p)
+                                intra_tr += df
+                                c += 0.55 * df
+                                if s_p == s_i and df >= 3:
+                                    c += 1.8
+                            elif cur_anc_bt is not None and prev_anc_bt is not None:
+                                df_o = abs(cur_anc_bt - prev_anc_bt)
+                                intra_tr += df_o
+                                c += 0.55 * df_o
+                    elif prev_anc_bt is not None and cur_anc_bt is not None:
+                        df_d = abs(cur_anc_bt - prev_anc_bt)
+                        intra_tr += df_d
+                        c += 0.55 * df_d
+                if cur_anc_bt is not None:
+                    prev_anc_bt = cur_anc_bt
+            if (is_single_string_crawl or is_open_trill_bounce) and intra_tr > cur_intra_travel + 1e-6:
                 return None
             if non_open_f:
                 sp = max(non_open_f) - min(non_open_f)
@@ -2217,31 +3039,18 @@ def _find_single_bar_box_solution(
                         prev_anchor if (prev_anchor is not None and prev_rq <= 0.50) else 0.0,
                         next_anchor if (next_anchor is not None and next_rest_q <= 0.50) else 0.0,
                     )
-                    allow_above_12_refund = neighbor_hi >= 13.5
+                    allow_above_12_refund = neighbor_hi >= 12.0
                     for f_val in non_open_f:
+                        eff_ns_r = neck_scale if (f_val + capo) <= 15 else 1.0
                         capped_f = min(float(f_val), 17.0)
-                        c -= weights.high_neck_weight * max(0.0, capped_f - 9.5)
+                        c -= eff_ns_r * weights.high_neck_weight * max(0.0, capped_f - 9.5)
                         if allow_above_12_refund:
-                            c -= weights.above_12_weight * max(0.0, capped_f - 12.0)
+                            c -= eff_ns_r * weights.above_12_weight * max(0.0, capped_f - 12.0)
 
                 if prev_anchor is not None:
                     c += 0.65 * _box_rf(prev_rq) * _box_shift(abs(box_anc - prev_anchor))
                 if next_anchor is not None:
                     c += 0.65 * _box_rf(next_rest_q) * _box_shift(abs(box_anc - next_anchor))
-            if (
-                prev_single_midi_sf is not None
-                and notes[0].midi == prev_single_midi_sf[0]
-                and path[0][1] > 0
-                and path[0] != prev_single_midi_sf[1]
-            ):
-                c += 9.5
-            if (
-                next_single_midi_sf is not None
-                and notes[-1].midi == next_single_midi_sf[0]
-                and path[-1][1] > 0
-                and path[-1] != next_single_midi_sf[1]
-            ):
-                c += 9.5
             return c, path
 
         def search_midis(m_i: int) -> None:
@@ -2262,8 +3071,8 @@ def _find_single_bar_box_solution(
         return None
     if not drifted:
         # Synthesize diagnostic entry describing the single-string crawl span
-        crawl_sfs = sorted(set(cur_sfs), key=lambda sf: sf[1])
-        return best_path, [(notes[0].midi, [crawl_sfs[0], crawl_sfs[-1]])]
+        crawl_sfs = sorted({v_b[0] for v_b in beat_cur_sfs}, key=lambda sf: sf[1])
+        return best_path, [(beat_notes[0][0].midi, [crawl_sfs[0], crawl_sfs[-1]])]
     return best_path, drifted
 
 
@@ -2279,7 +3088,14 @@ def _extract_single_bar_box_grips(
     weights: FretboardWeights,
 ) -> dict[int, set[tuple[int, int]]]:
     """Solve single-box `(string, fret)` grips for bars exhibiting avoidable unison drift or single-string crawl."""
-    active_items = [(active_beats[t][0], cur_voicings[t], active_beats[t][1]) for t in range(len(active_beats))]
+    active_items = [
+        (
+            active_beats[t][0],
+            pitched_voicing_and_notes(cur_voicings[t], active_beats[t][0].notes)[0],
+            active_beats[t][1],
+        )
+        for t in range(len(active_beats))
+    ]
     by_bar: dict[int, list[int]] = defaultdict(list)
     for t, (bt, _) in enumerate(active_beats):
         by_bar[bt.bar_index].append(t)
@@ -2334,12 +3150,14 @@ def _extract_single_bar_box_grips(
         )
         if sol is not None:
             opt_path, _ = sol
-            for t, sf in zip(t_list, opt_path):
-                box_prefs[t] = {sf}
-            for t_ext in ext_f_ties:
-                box_prefs[t_ext] = {opt_path[0]}
-            for t_ext in ext_l_ties:
-                box_prefs[t_ext] = {opt_path[-1]}
+            for t, v_box in zip(t_list, opt_path):
+                box_prefs[t] = set(v_box)
+            if len(opt_path[0]) == 1:
+                for t_ext in ext_f_ties:
+                    box_prefs[t_ext] = set(opt_path[0])
+            if len(opt_path[-1]) == 1:
+                for t_ext in ext_l_ties:
+                    box_prefs[t_ext] = set(opt_path[-1])
 
     # Consolidate back-to-back identical 2-note single-note HOPO motifs `(m0 -> m1) == (m0 -> m1)`
     # that hopped across different fretted strings/boxes (e.g. `B:3h5 -> G:7h9` across a barline).
@@ -2438,6 +3256,20 @@ def _run_viterbi_pass(
         tied_pairs = tied_pairs_list[t]
         prefs_t = grip_prefs.get(t) if grip_prefs else None
         bprefs_t = box_prefs.get(t) if box_prefs else None
+        is_exempt_dive_t = bool(
+            tuning is not None
+            and t >= 2
+            and rest_q == 0.0
+            and active_beats[t - 1][1] == 0.0
+            and is_chained_descending_slide_dive(
+                active_beats[t - 2][0].notes,
+                prev_beat.notes,
+                cur_beat.notes,
+                tuning,
+                capo=capo,
+                max_fret=max_fret,
+            )
+        )
 
         cur_dp = [math.inf] * len(cur_cands)
         cur_bp = [-1] * len(cur_cands)
@@ -2464,14 +3296,20 @@ def _run_viterbi_pass(
             cur_high_neck_tax = 0.0
             cur_above_12_tax = 0.0
             cur_treble_open_repeat_bonus = 0.0
-            if not weights.is_bass_profile and rest_q <= 0.50:
-                if len(p_cur_vj) == 1 and p_cur_vj[0][1] == 0 and p_cur_vj[0][0] >= 3:
+            if rest_q <= 0.50:
+                if not weights.is_bass_profile and len(p_cur_vj) == 1 and p_cur_vj[0][1] == 0 and p_cur_vj[0][0] >= 3:
                     cur_treble_open_repeat_bonus = weights.open_string_bonus
                 elif a_cur_v is not None:
                     non_open_cur = [f for _, f in p_cur_vj if f > 0]
                     if non_open_cur:
                         avg_phys_f = (sum(non_open_cur) / len(non_open_cur)) + capo
-                        if avg_phys_f > 9.5:
+                        if weights.is_bass_profile:
+                            if avg_phys_f > weights.high_neck_start_fret and max(non_open_cur) + capo <= 9:
+                                capped_bass_f = min(avg_phys_f, 9.0)
+                                cur_high_neck_tax = weights.high_neck_weight * max(
+                                    0.0, capped_bass_f - weights.high_neck_start_fret
+                                )
+                        elif avg_phys_f > 9.5:
                             capped_box_f = min(avg_phys_f, 17.0)
                             cur_high_neck_tax = weights.high_neck_weight * max(0.0, capped_box_f - 9.5)
                             if (min(non_open_cur) + capo) >= 10:
@@ -2500,25 +3338,49 @@ def _run_viterbi_pass(
                     capo=capo,
                     max_fret=max_fret,
                     carry_open_anchor=open_pivot,
+                    prev_duration_quarters=prev_beat.duration_quarters,
+                    exempt_open_dive_slide=is_exempt_dive_t,
                 )
                 if math.isinf(tr):
                     continue
                 # Once the hand is already anchored inside a mid/upper-neck box (`|a_cur - a_prev| <= 2.5`),
                 # treat `high_neck` as a phrase-entry preference rather than re-taxing every connected
-                # 8th/16th note across all boxes (`frets 7-10` and `10-17` smoothly with no cliff at fret 10),
+                # 8th/16th note across all boxes (`frets 7-17` on guitar, `5-9` on bass gallops),
                 # and avoid accumulating multi-bar open-string bonuses on repeated treble-string (`G/B/e`)
-                # tremolo drones so solos never crawl down to `s5:f0`.
+                # tremolo drones or fast open-HOPO trills (`0h2p0h2p0...`) so solos never crawl to `s5:f0`.
                 eff_em = em
+                box_step_limit = (
+                    2.0
+                    if weights.is_bass_profile
+                    else (
+                        3.0
+                        if (
+                            a_prev_v is not None
+                            and a_cur_v is not None
+                            and (min(a_prev_v, a_cur_v) + capo) >= 12.0
+                        )
+                        else 2.5
+                    )
+                )
                 if (
                     cur_high_neck_tax > 0.0
                     and a_prev_v is not None
                     and a_cur_v is not None
-                    and abs(a_cur_v - a_prev_v) <= 2.5
+                    and abs(a_cur_v - a_prev_v) <= box_step_limit
                 ):
                     eff_em -= cur_high_neck_tax
-                    if cur_above_12_tax > 0.0 and (a_prev_v + capo) >= 13.5:
+                    if cur_above_12_tax > 0.0 and (a_prev_v + capo) >= 12.0:
                         eff_em -= cur_above_12_tax
-                elif cur_treble_open_repeat_bonus > 0.0 and cur_v == prev_v:
+                elif cur_treble_open_repeat_bonus > 0.0 and (
+                    cur_v == prev_v
+                    or (
+                        rest_q == 0.0
+                        and len(prev_v) == 1
+                        and prev_v[0][0] == p_cur_vj[0][0]
+                        and bool(p_cur_nj)
+                        and (p_cur_nj[0].hopo_origin or p_cur_nj[0].hopo_destination)
+                    )
+                ):
                     eff_em += 0.95 * cur_treble_open_repeat_bonus
                 total = prev_dp[i] + tr + eff_em
                 if total < best_cost:
@@ -2961,6 +3823,13 @@ def analyze_track_ergonomics(
                         f"s{s_i}:f{f_i} outside [0..{eff_max_f}] (physical fret {f_i + track.capo} > {max_fret})",
                     )
                 )
+            if f_i == 0 and n.slide_flags is not None and (n.slide_flags & 0b111100) != 0:
+                found.append(
+                    (
+                        "open_string_slide",
+                        f"unconnected slide (flags={n.slide_flags}) on open string s{s_i}:f0 (MIDI {n.midi})",
+                    )
+                )
             if n.has_bend:
                 if f_i == 0:
                     found.append(("open_string_bend", f"open-string bend on s{s_i}:f0 (MIDI {n.midi})"))
@@ -2985,6 +3854,16 @@ def analyze_track_ergonomics(
                         found.append(
                             ("nut_bend", f"same-fret adjacent oblique bend collision s{s_i}:f{f_i}b + s{s_i + 1}:f{f_i}")
                         )
+                    elif any(
+                        f_o > 0
+                        and not n_o.has_bend
+                        and s_i > s_o
+                        and ((s_i - s_o) >= 2 or f_i > f_o)
+                        for (s_o, f_o), n_o in zip(voicing, ns)
+                    ):
+                        found.append(
+                            ("nut_bend", f"awkward upper-string oblique bend on s{s_i}:f{f_i}b over held lower string")
+                        )
 
         if len(voicing) >= 2:
             blues_shuffle_v = is_blues_shuffle_sixth_voicing(
@@ -3006,9 +3885,16 @@ def analyze_track_ergonomics(
                 found.append(("multi_string_skip_chord", f"internal string gap {max_gap} >= 2"))
             elif is_split_block_chord_gap(voicing, ns):
                 found.append(("split_block_chord", "muted inner string splits 3+ note chord block"))
-            elif is_unmutable_open_skip_chord(voicing):
+            elif is_unmutable_open_skip_chord(voicing, ns):
                 found.append(("split_block_chord", "two open strings straddle un-mutable skipped inner string"))
-            elif len(voicing) == 2 and max_gap >= 1 and abs(ns[0].midi - ns[1].midi) <= 7:
+            elif (
+                len(voicing) == 2
+                and max_gap >= 1
+                and abs(ns[0].midi - ns[1].midi) <= 7
+                and not is_open_chord_damped_fifth_dyad(
+                    voicing, ns, is_bass=w.is_bass_profile, is_acoustic=w.is_acoustic_profile
+                )
+            ):
                 found.append(
                     ("close_dyad_skip", f"close dyad ({abs(ns[0].midi - ns[1].midi)} st) skips {max_gap} string(s)")
                 )
@@ -3017,7 +3903,8 @@ def analyze_track_ergonomics(
             min_f = min(non_open_v) if non_open_v else 0
             index_barre = is_index_rooted_barre(by_string, min_f, span_v)
             upper_f_v = is_contiguous_upper_f_shape_chord(by_string, min_f, span_v)
-            if not index_barre:
+            caged_inner_v = is_movable_caged_inner_chord(by_string, min_f, span_v)
+            if not index_barre and not caged_inner_v:
                 is_two_note_v = len(by_string) == 2
                 found_inv = False
                 for i_lo in range(len(by_string)):
@@ -3036,7 +3923,16 @@ def analyze_track_ergonomics(
                     if found_inv:
                         break
 
-            if len(non_open_v) >= 3 and not upper_f_v and not blues_shuffle_v:
+            if w.is_acoustic_profile and len(non_open_v) >= 2:
+                max_phys_ac = max(f_val + track.capo for f_val in non_open_v)
+                if max_phys_ac >= 15:
+                    found.append(
+                        (
+                            "high_wound_chord",
+                            f"acoustic over-body chord/dyad reaches physical fret {max_phys_ac} (> 14th-fret neck joint)",
+                        )
+                    )
+            if len(non_open_v) >= 3 and not upper_f_v and not caged_inner_v and not blues_shuffle_v:
                 for s_idx, f_val in by_string:
                     phys_fw = f_val + track.capo
                     is_bad_wound = (
@@ -3055,15 +3951,26 @@ def analyze_track_ergonomics(
                 and max(non_open_v) > w.open_position_max_fret
                 and not is_open_bass_pedal_voicing(voicing)
                 and not is_open_string_unison_dyad(voicing, ns)
+                and not is_open_high_e_bend_drone(voicing, ns, num_strings=len(track.tuning))
             ):
                 found.append(("open_high_clash", f"open string combined with high fret {max(non_open_v)}"))
 
         return found
 
-    clean_alt_cache: dict[tuple[tuple[int, bool, bool], ...], bool] = {}
+    clean_alt_cache: dict[tuple[tuple[int, bool, bool, bool], ...], bool] = {}
 
     def _has_defect_free_alternative(ns: Sequence[NoteRecord]) -> bool:
-        sig = tuple(sorted((n.midi, n.has_bend, n.bend_semitones >= 1.5) for n in ns))
+        sig = tuple(
+            sorted(
+                (
+                    n.midi,
+                    n.has_bend,
+                    n.bend_semitones >= 1.5,
+                    bool(n.slide_flags is not None and (n.slide_flags & 0b111100) != 0),
+                )
+                for n in ns
+            )
+        )
         if sig in clean_alt_cache:
             return clean_alt_cache[sig]
         cands, used_fb = enumerate_beat_voicings(
@@ -3132,19 +4039,28 @@ def analyze_track_ergonomics(
                         )
                     )
 
-            # Check mixed pitched + muted `x` beats (e.g. Hendrix octave `s1:f7 + s2:x + s3:f9`)
-            # for misplaced muted damper strings sitting outside the skipped pitched string gap
+            # Check mixed pitched + muted `x` beats:
+            # 1. `misplaced_muted_damper`: an inner string gap inside `p_s_min..p_s_max` was left uncovered
+            #    while an available `x` damper sat outside `p_s_min..p_s_max` (outer funk-rake `x` dampers are valid).
+            # 2. `funk_strum_open_string`: `>= 2` simultaneous `x` mutes combined with an open treble string (`s >= 3`)
+            #    when a clean all-fretted voicing exists.
             muted_in_beat = [n for n in beat.notes if n.muted]
             if muted_in_beat and len(voicing) >= 2:
-                p_s_min = min(s for s, _ in voicing)
-                p_s_max = max(s for s, _ in voicing)
-                if (p_s_max - p_s_min + 1) > len(voicing):
+                p_strings_a = {s for s, _ in voicing}
+                m_strings_a = {mn.string_idx for mn in muted_in_beat}
+                p_s_min = min(p_strings_a)
+                p_s_max = max(p_strings_a)
+                uncovered_a = [
+                    s_mid
+                    for s_mid in range(p_s_min + 1, p_s_max)
+                    if s_mid not in p_strings_a and s_mid not in m_strings_a
+                ]
+                if uncovered_a:
                     for mn in muted_in_beat:
                         if not (p_s_min < mn.string_idx < p_s_max):
                             can_place_inside = any(
                                 0 <= (mn.midi - track.tuning[s_mid] - track.capo) <= max_fret
-                                for s_mid in range(p_s_min + 1, p_s_max)
-                                if s_mid not in {s for s, _ in voicing}
+                                for s_mid in uncovered_a
                             )
                             if can_place_inside:
                                 report.split_block_chords.append(
@@ -3153,10 +4069,41 @@ def analyze_track_ergonomics(
                                         beat.beat_index_in_voice,
                                         "misplaced_muted_damper",
                                         voicing,
-                                        f"muted damper s{mn.string_idx}:x sits outside pitched gap s{p_s_min}..s{p_s_max}",
+                                        f"muted damper s{mn.string_idx}:x sits outside uncovered pitched gap s{p_s_min}..s{p_s_max}",
                                     )
                                 )
                                 break
+            if not w.is_bass_profile and len(muted_in_beat) >= 2:
+                open_treble = next(((s_p, f_p) for s_p, f_p in voicing if f_p == 0 and s_p >= 3), None)
+                if open_treble is not None:
+                    cands_f, fb_f = enumerate_beat_voicings(
+                        beat.notes,
+                        tuning=track.tuning,
+                        capo=track.capo,
+                        max_fret=max_fret,
+                        max_span=max_span,
+                    )
+                    has_fretted_funk_alt = (not fb_f) and any(
+                        all(
+                            not (sf_c[1] == 0 and sf_c[0] >= 3)
+                            for sf_c, n_c in zip(cv_f, beat.notes)
+                            if not n_c.muted
+                        )
+                        and not _classify_voicing_issues(
+                            pitched_voicing_and_notes(cv_f, beat.notes)[0], ns
+                        )
+                        for cv_f in cands_f
+                    )
+                    if has_fretted_funk_alt:
+                        report.open_high_clashes.append(
+                            ErgonomicIssue(
+                                beat.bar_index,
+                                beat.beat_index_in_voice,
+                                "funk_strum_open_string",
+                                voicing,
+                                f"open treble string s{open_treble[0]}:f0 inside {len(muted_in_beat)}-mute funk rake",
+                            )
+                        )
 
             raw_issues = _classify_voicing_issues(voicing, ns)
             if raw_issues:
@@ -3185,6 +4132,8 @@ def analyze_track_ergonomics(
                         report.high_wound_chords.append(iss)
                     elif cat == "open_high_clash":
                         report.open_high_clashes.append(iss)
+                    elif cat == "open_string_slide":
+                        report.broken_legato_transitions.append(iss)
 
             legato_pairs_here = (
                 _match_articulated_legato_pairs(prev_notes, ns)
@@ -3256,6 +4205,21 @@ def analyze_track_ergonomics(
                             len(legato_pairs_here) == 1
                             and (f_p == 0 or f_c == 0)
                             and pn.midi != cn.midi
+                            and not (
+                                f_p > 0
+                                and f_c == 0
+                                and s_c == s_p
+                                and len(voice_active) >= 3
+                                and voice_active[-2][2] == 0.0
+                                and is_chained_descending_slide_dive(
+                                    [n_pp for n_pp in voice_active[-3][0].notes if not n_pp.muted],
+                                    prev_notes,
+                                    ns,
+                                    track.tuning,
+                                    capo=track.capo,
+                                    max_fret=max_fret,
+                                )
+                            )
                             and can_play_fretted_slide_on_any_string(
                                 pn, cn, track.tuning, capo=track.capo, max_fret=max_fret
                             )
@@ -3372,6 +4336,29 @@ def analyze_track_ergonomics(
                                 f"consecutive unison MIDI {c_ns_a[0].midi} hopped s{s_pa}:f{f_pa} -> s{s_ca}:f{f_ca}",
                             )
                         )
+                    elif (
+                        len(p_ns_a) == 1
+                        and len(prev_v_a) == 1
+                        and len(c_ns_a) >= 2
+                        and len(cur_v_a) == len(c_ns_a)
+                        and p_ns_a[0].has_bend
+                        and prev_v_a[0][1] > 0
+                        and not va_ties[idx_a]
+                    ):
+                        for cn_a, csf_a in zip(c_ns_a, cur_v_a):
+                            if cn_a.midi == p_ns_a[0].midi and cn_a.has_bend and csf_a[1] > 0 and csf_a != prev_v_a[0]:
+                                s_pa, f_pa = prev_v_a[0]
+                                s_ca, f_ca = csf_a
+                                report.unison_position_drifts.append(
+                                    ErgonomicIssue(
+                                        cur_bt_a.bar_index,
+                                        cur_bt_a.beat_index_in_voice,
+                                        "unison_string_hop",
+                                        cur_v_a,
+                                        f"consecutive bent unison MIDI {cn_a.midi} hopped s{s_pa}:f{f_pa}b -> s{s_ca}:f{f_ca}b",
+                                    )
+                                )
+                                break
             by_bar_va: dict[int, list[int]] = defaultdict(list)
             for idx_a, (bt_a, _, _) in enumerate(voice_active):
                 by_bar_va[bt_a.bar_index].append(idx_a)
@@ -3396,6 +4383,12 @@ def analyze_track_ergonomics(
                     n_w = ns_w[0]
                     if w.is_bass_profile:
                         is_extreme_wound = (s_w == 0 and phys_w >= 13) or (s_w == 1 and phys_w >= 15)
+                    elif w.is_acoustic_profile:
+                        is_extreme_wound = (
+                            (s_w == 0 and phys_w >= 12)
+                            or (s_w == 1 and phys_w >= 13)
+                            or (s_w == 2 and phys_w >= 15)
+                        )
                     else:
                         is_extreme_wound = (
                             (s_w == 0 and phys_w >= 16)
@@ -3441,9 +4434,17 @@ def analyze_track_ergonomics(
                             )
                             if w.is_bass_profile
                             else (
-                                (s_alt == 0 and (n_w.midi - track.tuning[s_alt]) >= 16)
-                                or (s_alt == 1 and (n_w.midi - track.tuning[s_alt]) >= 17)
-                                or (s_alt == 2 and (n_w.midi - track.tuning[s_alt]) >= 20)
+                                (
+                                    (s_alt == 0 and (n_w.midi - track.tuning[s_alt]) >= 12)
+                                    or (s_alt == 1 and (n_w.midi - track.tuning[s_alt]) >= 13)
+                                    or (s_alt == 2 and (n_w.midi - track.tuning[s_alt]) >= 15)
+                                )
+                                if w.is_acoustic_profile
+                                else (
+                                    (s_alt == 0 and (n_w.midi - track.tuning[s_alt]) >= 16)
+                                    or (s_alt == 1 and (n_w.midi - track.tuning[s_alt]) >= 17)
+                                    or (s_alt == 2 and (n_w.midi - track.tuning[s_alt]) >= 20)
+                                )
                             )
                         )
                         for s_alt in range(len(track.tuning))
@@ -3681,6 +4682,11 @@ def analyze_track_ergonomics(
                     if not all(
                         any(
                             (1 if nl[0].has_bend else 0) <= (nl[0].midi - o_m - track.capo) <= 3
+                            and not (
+                                (len(bt_op.notes) - len(nl)) >= 2
+                                and s_o >= 3
+                                and (nl[0].midi - o_m - track.capo) == 0
+                            )
                             and (
                                 not nl[0].has_bend
                                 or not is_stiff_low_fret_single_bend(
@@ -3689,7 +4695,7 @@ def analyze_track_ergonomics(
                             )
                             for s_o, o_m in enumerate(track.tuning)
                         )
-                        for nl in p_notes_op
+                        for (bt_op, _, _), nl in zip(items_op, p_notes_op)
                     ):
                         continue
                     first_op = idxs_op[0]
@@ -3839,7 +4845,11 @@ def _is_defect_free_chord_voicing(
         if not can_barre or fingers_needed > 4:
             return False
     by_fretted = [(s, f) for s, f in by_all if f > 0]
-    if len(by_fretted) >= 2 and not is_index_rooted_barre(by_fretted, min_f, span):
+    if (
+        len(by_fretted) >= 2
+        and not is_index_rooted_barre(by_fretted, min_f, span)
+        and not is_movable_caged_inner_chord(by_fretted, min_f, span)
+    ):
         is_two_note_f = len(by_fretted) == 2
         for i in range(len(by_fretted)):
             s_lo, f_lo = by_fretted[i]
@@ -4029,11 +5039,15 @@ def retune_track_to_tuning_and_capo(
     if deletions:
         doc.apply_note_deletions(deletions, track_idx=track_idx)
 
+    # Snapshot true sounding `BeatRecord`/`NoteRecord`s BEFORE updating `<CapoFret>`/`<Tuning>`,
+    # because native GP8 XML stores `<Property name='Midi'>` as `tuning[s] + fret` (un-capoed).
+    orig_beats = doc.get_track_beats(track_idx, include_rests=False)
+
     # 2. Update `<Staff><Properties>` (`Tuning` + `CapoFret`) and relocate/adapt note occurrences
     doc.set_track_tuning_and_capo(track_idx, target_tuning, capo=target_capo, label=eff_label)
 
     pitch_updates: list[NotePitchUpdate] = []
-    for bt in doc.get_track_beats(track_idx, include_rests=False):
+    for bt in orig_beats:
         for n in bt.notes:
             if n.muted:
                 s_m = min(max(0, n.string_idx), len(target_tuning) - 1)

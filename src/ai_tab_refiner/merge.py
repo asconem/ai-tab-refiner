@@ -164,6 +164,21 @@ def _is_lower_compatible_tuning(
     )
 
 
+def _is_native_capo_master_vs_uncapoed_stem(
+    master_tuning: Sequence[int],
+    master_capo: int,
+    src_tuning: Sequence[int],
+    src_capo: int,
+) -> bool:
+    """Return True when Master carries a native `<CapoFret> > 0` and an AI stem `.gp` exported at `Capo = 0`."""
+    return (
+        master_capo > 0
+        and src_capo == 0
+        and len(master_tuning) >= 4
+        and len(master_tuning) == len(src_tuning)
+    )
+
+
 def _notes_fit_track_tuning(notes: Sequence[NoteRecord], track_info: Any) -> bool:
     """Return True if all non-muted `notes` fall within `track_info`'s playable MIDI range."""
     if not track_info.tuning:
@@ -817,6 +832,7 @@ def _regrid_transplant_track(
                                 nrec.fret,
                                 transpose_octave=target_track.transpose_octave,
                                 transpose_chromatic=target_track.transpose_chromatic,
+                                capo=target_track.capo,
                             )
                             key = (nrec.midi, nrec.string_idx, nrec.fret)
                             if cur == 0 and is_carry and key in prev_bar_tail_notes:
@@ -1077,11 +1093,16 @@ def merge_stem_tracks(
         src_info = src_doc.get_track(src_idx)
 
         preserve_lower_master_tuning = False
+        preserve_native_master_capo = False
+        saved_master_tuning: list[int] = []
+        saved_master_capo = 0
         if spec.target_track_idx is None:
             tgt_idx = _append_new_track_slot(master_doc, src_doc, src_idx, track_name=spec.track_name)
         else:
             tgt_idx = spec.target_track_idx
             orig_tgt_info = master_doc.get_track(tgt_idx)
+            saved_master_tuning = list(orig_tgt_info.tuning)
+            saved_master_capo = orig_tgt_info.capo
             preserve_lower_master_tuning = (
                 orig_tgt_info.is_fretted
                 and src_info.is_fretted
@@ -1092,6 +1113,19 @@ def merge_stem_tracks(
                     src_info.capo,
                 )
             )
+            preserve_native_master_capo = (
+                orig_tgt_info.is_fretted
+                and src_info.is_fretted
+                and _is_native_capo_master_vs_uncapoed_stem(
+                    orig_tgt_info.tuning,
+                    orig_tgt_info.capo,
+                    src_info.tuning,
+                    src_info.capo,
+                )
+            )
+            # When Master has a native Capo > 0 and Stem exported at Capo 0, let transplant/regrid
+            # land on Stem's (tuning, capo=0) first so true sounding MIDI is unambiguous, then
+            # adapt cleanly back onto Master's `(saved_master_tuning, saved_master_capo)` below.
             _sync_track_tuning_properties(
                 master_doc,
                 tgt_idx,
@@ -1182,7 +1216,18 @@ def merge_stem_tracks(
                 )
                 mode = "audio_regrid"
 
-        if preserve_lower_master_tuning:
+        if preserve_native_master_capo:
+            from ai_tab_refiner.fretboard import retune_track_to_tuning_and_capo
+
+            retune_track_to_tuning_and_capo(
+                master_doc,
+                tgt_idx,
+                saved_master_tuning,
+                capo=saved_master_capo,
+                optimize_after=False,
+            )
+            _sanitize_dangling_ties(master_doc, tgt_idx)
+        elif preserve_lower_master_tuning:
             _retune_track_notes_to_track_tuning(master_doc, tgt_idx)
             _sanitize_dangling_ties(master_doc, tgt_idx)
 
@@ -1306,6 +1351,14 @@ def _copy_single_bar_xml(
         rhythm_map[src_rid] = nid
         return nid
 
+    src_t_info = src_doc.get_track(src_track_idx)
+    dest_t_info = dest_doc.get_track(dest_track_idx)
+    cross_tuning_or_capo = (
+        src_t_info.is_fretted
+        and dest_t_info.is_fretted
+        and (src_t_info.tuning != dest_t_info.tuning or src_t_info.capo != dest_t_info.capo)
+    )
+
     src_mb = src_doc.root.findall("MasterBars/MasterBar")[bar_idx]
     src_bar_id = int((src_mb.findtext("Bars") or "").split()[src_track_idx])
     src_bar_el = src_doc._bars_by_id[src_bar_id]
@@ -1342,9 +1395,67 @@ def _copy_single_bar_xml(
                     n_el = new_b.find("Notes")
                     if n_el is not None and n_el.text and n_el.text.strip():
                         new_nids: list[int] = []
+                        used_dest_strings: set[int] = set()
                         for n_tok in n_el.text.split():
                             snid = int(n_tok)
                             new_n = deepcopy(src_doc._notes_by_id[snid])
+                            if cross_tuning_or_capo and dest_t_info.tuning:
+                                s_txt = new_n.findtext("Properties/Property[@name='String']/String")
+                                f_txt = new_n.findtext("Properties/Property[@name='Fret']/Fret")
+                                m_txt = new_n.findtext("Properties/Property[@name='Midi']/Number")
+                                is_muted = new_n.find("Properties/Property[@name='Muted']/Enable") is not None
+                                has_bend = new_n.find("Properties/Property[@name='Bended']/Enable") is not None
+                                if s_txt is not None and f_txt is not None and m_txt is not None:
+                                    s_orig = int(s_txt.strip())
+                                    f_orig = int(f_txt.strip())
+                                    raw_m = int(m_txt.strip())
+                                    sounding_m = GPDocument.resolve_sounding_midi(
+                                        raw_m, s_orig, f_orig, src_t_info.tuning, src_t_info.capo
+                                    )
+                                    if is_muted:
+                                        s_dst = min(max(0, s_orig), len(dest_t_info.tuning) - 1)
+                                        f_dst = max(0, f_orig)
+                                        m_dst = dest_t_info.tuning[s_dst] + f_dst + dest_t_info.capo
+                                        used_dest_strings.add(s_dst)
+                                        dest_doc._set_note_pitch(
+                                            new_n,
+                                            m_dst,
+                                            s_dst,
+                                            f_dst,
+                                            transpose_octave=dest_t_info.transpose_octave,
+                                            transpose_chromatic=dest_t_info.transpose_chromatic,
+                                            capo=dest_t_info.capo,
+                                        )
+                                    else:
+                                        max_f_dst = max(22, dest_t_info.fret_count) - dest_t_info.capo
+                                        min_f_dst = 1 if has_bend else 0
+                                        best_sf: tuple[int, int] | None = None
+                                        if 0 <= s_orig < len(dest_t_info.tuning) and s_orig not in used_dest_strings:
+                                            f_same = sounding_m - dest_t_info.tuning[s_orig] - dest_t_info.capo
+                                            if min_f_dst <= f_same <= max_f_dst:
+                                                best_sf = (s_orig, f_same)
+                                        if best_sf is None:
+                                            cands_sf: list[tuple[tuple[int, int], int, int]] = []
+                                            for s_i, om in enumerate(dest_t_info.tuning):
+                                                if s_i in used_dest_strings:
+                                                    continue
+                                                f_i = sounding_m - om - dest_t_info.capo
+                                                if min_f_dst <= f_i <= max_f_dst:
+                                                    cands_sf.append(((abs(s_i - s_orig), abs(f_i - f_orig)), s_i, f_i))
+                                            if cands_sf:
+                                                cands_sf.sort(key=lambda it: it[0])
+                                                best_sf = (cands_sf[0][1], cands_sf[0][2])
+                                        if best_sf is not None:
+                                            used_dest_strings.add(best_sf[0])
+                                            dest_doc._set_note_pitch(
+                                                new_n,
+                                                sounding_m,
+                                                best_sf[0],
+                                                best_sf[1],
+                                                transpose_octave=dest_t_info.transpose_octave,
+                                                transpose_chromatic=dest_t_info.transpose_chromatic,
+                                                capo=dest_t_info.capo,
+                                            )
                             nnid = next_note_id
                             next_note_id += 1
                             new_n.attrib["id"] = str(nnid)
@@ -1574,12 +1685,10 @@ def condense_guitar_layers(
 
                 compat_lead_tuning = same_lead_tuning or (
                     len(extra_info.tuning) == len(lead_info.tuning)
-                    and extra_info.capo == lead_info.capo
                     and _notes_fit_track_tuning(ex_notes, lead_info)
                 )
                 compat_rhy_tuning = same_rhy_tuning or (
                     len(extra_info.tuning) == len(rhy_info.tuning)
-                    and extra_info.capo == rhy_info.capo
                     and _notes_fit_track_tuning(ex_notes, rhy_info)
                 )
 
@@ -2572,13 +2681,20 @@ def _move_single_bar_between_tracks(
                     f_el = n_el.find("Properties/Property[@name='Fret']/Fret")
                     m_el = n_el.find("Properties/Property[@name='Midi']/Number")
                     if s_el is not None and f_el is not None and m_el is not None:
+                        s_v = int((s_el.text or "0").strip())
+                        f_v = int((f_el.text or "0").strip())
+                        raw_m = int((m_el.text or "0").strip())
+                        sounding_m = doc.resolve_sounding_midi(
+                            raw_m, s_v, f_v, dest_info.tuning, dest_info.capo
+                        )
                         doc._set_note_pitch(
                             n_el,
-                            int((m_el.text or "0").strip()),
-                            int((s_el.text or "0").strip()),
-                            int((f_el.text or "0").strip()),
+                            sounding_m,
+                            s_v,
+                            f_v,
                             transpose_octave=dest_info.transpose_octave,
                             transpose_chromatic=dest_info.transpose_chromatic,
+                            capo=dest_info.capo,
                         )
 
     _replace_bar_with_empty_rest(doc, src_track_idx, bar_idx, bar_quarters)
@@ -2914,13 +3030,20 @@ def _swap_single_bar_between_tracks(
                         f_el = n_el.find("Properties/Property[@name='Fret']/Fret")
                         m_el = n_el.find("Properties/Property[@name='Midi']/Number")
                         if s_el is not None and f_el is not None and m_el is not None:
+                            s_v = int((s_el.text or "0").strip())
+                            f_v = int((f_el.text or "0").strip())
+                            raw_m = int((m_el.text or "0").strip())
+                            sounding_m = doc.resolve_sounding_midi(
+                                raw_m, s_v, f_v, dst_info.tuning, dst_info.capo
+                            )
                             doc._set_note_pitch(
                                 n_el,
-                                int((m_el.text or "0").strip()),
-                                int((s_el.text or "0").strip()),
-                                int((f_el.text or "0").strip()),
+                                sounding_m,
+                                s_v,
+                                f_v,
                                 transpose_octave=dst_info.transpose_octave,
                                 transpose_chromatic=dst_info.transpose_chromatic,
+                                capo=dst_info.capo,
                             )
 
 

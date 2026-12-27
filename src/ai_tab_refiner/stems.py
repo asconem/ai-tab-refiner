@@ -34,9 +34,12 @@ _PART_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("vocals", re.compile(r"\bvocal|\bvoice\b|\bvox\b", re.I)),
     ("keys", re.compile(r"\bpiano\b|\bkeys?\b|\bsynth\b|\borgan\b", re.I)),
     ("other", re.compile(r"\bother\b", re.I)),
+    ("metronome", re.compile(r"\bmetronome\b|\bclick[\s_-]*track\b", re.I)),
+    ("mix", re.compile(r"\bfull[\s_-]*mix\b|\bmaster[\s_-]*mix\b", re.I)),
 ]
 
-_MOISES_KHZ_PART_RE = re.compile(r"\b\d+\s*khz\s*-\s*([^-]+?)(?:\s*-|$)", re.I)
+_MOISES_KHZ_PART_RE = re.compile(r"\b\d+(?:\.\d+)?\s*khz\s*-\s*([^-]+?)(?:\s*-|$)", re.I)
+_MOISES_BARE_MIX_KHZ_RE = re.compile(r"-\s*\d+(?:\.\d+)?\s*khz\s*$", re.I)
 _PREMIXED_DRUMS_RE = re.compile(
     r"(?:\b(?:lead|solo|rhythm|rhy|acoustic|bass|guitars?|gtrs?|keys|piano|synth|organ)\b"
     r"[\s_+-]*(?:\+|with|and)?[\s_+-]*drums?\b|\+\s*drums?\b)",
@@ -280,7 +283,7 @@ def discover_moises_stems(stems_dir: str | Path) -> tuple[dict[str, Path], Path 
         part = _classify_part_name(p.stem)
         if part == "drums":
             drums_file = p
-        elif part not in {"vocals", "other", "keys"}:
+        elif part not in {"vocals", "other", "keys", "mix", "metronome"}:
             # Handle duplicate names safely
             key = part
             suffix = 2
@@ -294,6 +297,12 @@ def discover_moises_stems(stems_dir: str | Path) -> tuple[dict[str, Path], Path 
 
 def _classify_part_name(stem_name: str) -> str:
     m_khz = _MOISES_KHZ_PART_RE.search(stem_name)
+    if m_khz is None and _MOISES_BARE_MIX_KHZ_RE.search(stem_name):
+        # Moises full-mix download alongside stems (e.g. `Can't Stop - 8DyziWtkfBw - 48kHz.wav`)
+        prefix_only = _MOISES_BARE_MIX_KHZ_RE.sub("", stem_name)
+        norm_prefix = re.sub(r"[_\-+]+", " ", prefix_only)
+        if not any(pat.search(norm_prefix) for _, pat in _PART_PATTERNS):
+            return "mix"
     target = m_khz.group(1) if m_khz is not None else stem_name
     normalized = re.sub(r"[_\-+]+", " ", target)
     for label, pat in _PART_PATTERNS:
@@ -527,8 +536,8 @@ def cleanup_moises_stems_dir(
             for raw_p in raw_audios:
                 _unlink_tracked(raw_p)
 
-    # 2. Unused non-fretted prepared WAVs (`keys`, `vocals`, `other`)
-    for extra in ("keys", "vocals", "other"):
+    # 2. Unused non-fretted prepared WAVs (`keys`, `vocals`, `other`, `mix`, `metronome`)
+    for extra in ("keys", "vocals", "other", "mix", "metronome"):
         _unlink_tracked(solo_dir / f"{extra}.wav")
         _unlink_tracked(mix_dir / f"{extra}+drums.wav")
 

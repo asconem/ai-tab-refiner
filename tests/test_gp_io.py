@@ -5189,6 +5189,822 @@ class TestMoisesStemPrepAndMerge:
         bm_opt = [n for n in doc_bmud.get_track_notes(2) if n.bar_index == 0]
         assert bm_opt[0].string_idx >= 2 and bm_opt[0].fret <= 10
 
+    def test_native_gp8_capo_xml_cross_capo_merge_and_acoustic_ergonomics(self, tmp_path: Path) -> None:
+        """Verify native GP8 un-capoed `<Midi>` XML read/write, cross-capo `Master Capo 2 <- Stem Capo 0`
+        merging & condensation, human `'Solo'`/`'Capo'` track-role resolution, and symmetric acoustic
+        14th-fret body-joint & open-chord ergonomics (`Sweet Virginia` regressions).
+        """
+        from types import SimpleNamespace
+        from ai_tab_refiner.cli import _resolve_part_track_indices
+        from ai_tab_refiner.fretboard import (
+            assert_analyzer_backs_optimizer,
+            is_compact_shell_voicing,
+            is_open_chord_damped_fifth_dyad,
+            is_split_block_chord_gap,
+            is_unmutable_open_skip_chord,
+        )
+        from ai_tab_refiner.gp_io import BarFill, BarFillBeat, BarFillNote, NoteRecord
+        from ai_tab_refiner.merge import (
+            TrackMergeSpec,
+            _replace_bar_with_empty_rest,
+            condense_guitar_layers,
+            merge_stem_tracks,
+        )
+
+        # 1. Human track-role & track-order resolution (`Keith Richards - Guitar (Capo 2)` before `Mick Taylor - Guitar Solo`)
+        mock_tracks = [
+            SimpleNamespace(track_index=0, name="Mick Jagger - Voice", instrument_type="voice", tuning=[40, 45, 50, 55, 59, 64], capo=0, is_fretted=False),
+            SimpleNamespace(track_index=2, name="Keith Richards - Guitar (Capo 2)", instrument_type="steelGuitar", tuning=[40, 45, 50, 55, 59, 64], capo=2, is_fretted=True),
+            SimpleNamespace(track_index=3, name="Mick Taylor - Guitar Solo", instrument_type="steelGuitar", tuning=[40, 45, 50, 55, 59, 64], capo=0, is_fretted=True),
+            SimpleNamespace(track_index=5, name="Bill Wyman - Bass", instrument_type="electricBass", tuning=[28, 33, 38, 43], capo=0, is_fretted=True),
+        ]
+        resolved_roles = _resolve_part_track_indices(mock_tracks)
+        assert resolved_roles == {"lead": 3, "rhythm": 2, "bass": 5}
+
+        # 2. Native GP8 `<CapoFret>2` XML pitch encoding (`xml_midi == tuning[s] + fret`, `NoteRecord.midi == tuning[s] + fret + capo`)
+        master_capo_doc = GPDocument.load(WORKSPACE_GP)
+        for b_i in range(master_capo_doc.num_bars):
+            _replace_bar_with_empty_rest(master_capo_doc, 1, b_i, 4.0)
+        master_capo_doc.set_track_tuning_and_capo(1, [40, 45, 50, 55, 59, 64], capo=2)
+        master_capo_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        # Sounding A major on Capo 2 = open G shape (`s0:f3=45`, `s2:f0=52`, `s3:f0=57`, `s5:f3=69`)
+                        BarFillBeat(
+                            2.0,
+                            (
+                                BarFillNote(45, 0, 3),
+                                BarFillNote(52, 2, 0),
+                                BarFillNote(57, 3, 0),
+                                BarFillNote(69, 5, 3),
+                            ),
+                        ),
+                        BarFillBeat(2.0, (BarFillNote(50, 1, 3), BarFillNote(57, 3, 0))),
+                    ),
+                )
+            ],
+            track_idx=1,
+        )
+        assert master_capo_doc.verify_tuning_midi_invariance(1) == []
+        b0_capo_notes = [n for n in master_capo_doc.get_track_notes(1) if n.bar_index == 0]
+        assert sorted(n.midi for n in b0_capo_notes[:4]) == [45, 52, 57, 69]
+        # Verify underlying GPIF XML stores un-capoed `tuning[s] + fret` (`43` for `s0:f3`, `50` for `s2:f0`)
+        for n_capo in b0_capo_notes[:4]:
+            raw_xml_m = int(
+                master_capo_doc._notes_by_id[n_capo.note_id].findtext("Properties/Property[@name='Midi']/Number")
+            )
+            assert raw_xml_m == n_capo.midi - 2
+        master_capo_gp = tmp_path / "master_capo2.gp"
+        master_capo_doc.save(master_capo_gp)
+        reloaded_capo = GPDocument.load(master_capo_gp)
+        assert reloaded_capo.get_track(1).capo == 2
+        assert reloaded_capo.verify_tuning_midi_invariance(1) == []
+        assert sorted(n.midi for n in reloaded_capo.get_track_notes(1)[:4]) == [45, 52, 57, 69]
+
+        # 3. Cross-capo stem merge (`Master T1 Capo 2` <- `Stem Capo 0` with open-A `s1:f0=45` + secondary `Capo 0` layer)
+        stem_c0_doc = GPDocument.load(WORKSPACE_GP)
+        for b_i in range(stem_c0_doc.num_bars):
+            _replace_bar_with_empty_rest(stem_c0_doc, 0, b_i, 4.0)
+            _replace_bar_with_empty_rest(stem_c0_doc, 1, b_i, 4.0)
+        stem_c0_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        # Sounding A5 power chord written in Capo 0 (`s1:f0=45`, `s2:f2=52`, `s3:f2=57`)
+                        BarFillBeat(4.0, (BarFillNote(45, 1, 0), BarFillNote(52, 2, 2), BarFillNote(57, 3, 2))),
+                    ),
+                )
+            ],
+            track_idx=0,
+        )
+        stem_c0_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=1,
+                    beats=(
+                        # Secondary layer on Bar 1 (`D major`: `s2:f0=50`, `s3:f2=57`, `s4:f3=62`, `s5:f2=66`)
+                        BarFillBeat(
+                            4.0,
+                            (BarFillNote(50, 2, 0), BarFillNote(57, 3, 2), BarFillNote(62, 4, 3), BarFillNote(66, 5, 2)),
+                        ),
+                    ),
+                )
+            ],
+            track_idx=1,
+        )
+        stem_c0_gp = tmp_path / "stem_capo0.gp"
+        stem_c0_doc.save(stem_c0_gp)
+
+        merged_capo_doc, _ = merge_stem_tracks(
+            master_capo_gp,
+            [
+                TrackMergeSpec(source_gp=stem_c0_gp, source_track_idx=0, target_track_idx=1),
+                TrackMergeSpec(
+                    source_gp=stem_c0_gp,
+                    source_track_idx=1,
+                    target_track_idx=None,
+                    track_name="Rhythm Guitar (Layer 2)",
+                ),
+            ],
+        )
+        assert merged_capo_doc.get_track(1).capo == 2
+        assert merged_capo_doc.verify_tuning_midi_invariance(1) == []
+        m_b0 = [n for n in merged_capo_doc.get_track_notes(1) if n.bar_index == 0]
+        assert sorted(n.midi for n in m_b0) == [45, 52, 57]
+        a2_note = next(n for n in m_b0 if n.midi == 45)
+        assert (a2_note.string_idx, a2_note.fret) == (0, 3)  # Relocated from Capo-0 `s1:f0` -> Capo-2 `s0:f3`
+
+        extra_idx_c = len(merged_capo_doc.list_tracks()) - 1
+        crep_c = condense_guitar_layers(merged_capo_doc, 0, 1, [extra_idx_c])
+        assert crep_c.folded_to_rhythm_bars == 1
+        assert merged_capo_doc.verify_tuning_midi_invariance(1) == []
+        m_b1 = [n for n in merged_capo_doc.get_track_notes(1) if n.bar_index == 1]
+        assert sorted(n.midi for n in m_b1) == [50, 57, 62, 66]
+
+        # 4. Open-chord & fingerstyle predicates (`3-x-0-0`, `3-x-0` / `x-3-x-0`, `x-x-0-x-x-2`, `x-x-0-x-x-0`)
+        g5_open_notes = [
+            NoteRecord((0, 0, 0, 0), 1, 1, 1, 1, 0, 0, 0, 0, 0, 3, 45),
+            NoteRecord((0, 0, 0, 1), 2, 1, 1, 1, 0, 0, 0, 1, 2, 0, 52),
+            NoteRecord((0, 0, 0, 2), 3, 1, 1, 1, 0, 0, 0, 2, 3, 0, 57),
+        ]
+        assert is_split_block_chord_gap(((0, 3), (2, 0), (3, 0)), g5_open_notes) is False
+        assert is_open_chord_damped_fifth_dyad(((0, 3), (2, 0)), g5_open_notes[:2], is_acoustic=True) is True
+        assert is_open_chord_damped_fifth_dyad(((0, 3), (2, 0)), g5_open_notes[:2], is_acoustic=False) is False
+        assert is_open_chord_damped_fifth_dyad(
+            ((0, 0), (2, 3)),
+            [
+                NoteRecord((0, 0, 0, 0), 4, 1, 1, 1, 0, 0, 0, 0, 0, 0, 40),
+                NoteRecord((0, 0, 0, 1), 5, 1, 1, 1, 0, 0, 0, 1, 2, 3, 53),
+            ],
+            is_acoustic=True,
+        ) is False
+        d_tenth_notes = [
+            NoteRecord((0, 0, 0, 0), 6, 1, 1, 1, 0, 0, 0, 0, 2, 0, 50),
+            NoteRecord((0, 0, 0, 1), 7, 1, 1, 1, 0, 0, 0, 1, 5, 2, 66),
+        ]
+        d_ninth_notes = [
+            NoteRecord((0, 0, 0, 0), 8, 1, 1, 1, 0, 0, 0, 0, 2, 0, 50),
+            NoteRecord((0, 0, 0, 1), 9, 1, 1, 1, 0, 0, 0, 1, 5, 0, 64),
+        ]
+        assert is_compact_shell_voicing(((2, 0), (5, 2)), d_tenth_notes) is True
+        assert is_unmutable_open_skip_chord(((2, 0), (5, 0))) is False
+        assert is_unmutable_open_skip_chord(((1, 0), (3, 0))) is True
+        # Sustained tied open-D pedal (`tie_destination=True`) + single plucked open B (`s2:f0T + s4:f0`) is not a 2-string pick straddle
+        tied_d_open_b = [
+            NoteRecord((0, 0, 0, 0), 10, 1, 1, 1, 0, 0, 0, 0, 2, 0, 50, tie_destination=True),
+            NoteRecord((0, 0, 0, 1), 11, 1, 1, 1, 0, 0, 0, 1, 4, 0, 59, tie_destination=False),
+        ]
+        struck_d_open_b = [
+            NoteRecord((0, 0, 0, 0), 12, 1, 1, 1, 0, 0, 0, 0, 2, 0, 50, tie_destination=False),
+            NoteRecord((0, 0, 0, 1), 13, 1, 1, 1, 0, 0, 0, 1, 4, 0, 59, tie_destination=False),
+        ]
+        assert is_unmutable_open_skip_chord(((2, 0), (4, 0)), tied_d_open_b) is False
+        assert is_unmutable_open_skip_chord(((2, 0), (4, 0)), struck_d_open_b) is True
+        assert is_compact_shell_voicing(((2, 0), (5, 0)), d_ninth_notes) is True
+
+        # 5. Symmetric Acoustic Guitar (`steelGuitar`) 14th-fret body-joint over-body dyad (`G:16+B:19` -> `B:12+e:14`)
+        #    and acoustic `high_wound_single_note` (`A:14` -> `D:9`/`G:4`), both backed per-bar by `assert_analyzer_backs_optimizer`
+        ac_doc = GPDocument.load(WORKSPACE_GP)
+        tr0_el = ac_doc._tracks_by_id[ac_doc._track_order[0]]
+        it_el = tr0_el.find("InstrumentSet/Type")
+        in_el = tr0_el.find("InstrumentSet/Name")
+        assert it_el is not None and in_el is not None
+        it_el.text = "steelGuitar"
+        in_el.text = "Acoustic Guitar (steel)"
+        ac_doc.invalidate_cache()
+        _replace_bar_with_empty_rest(ac_doc, 0, 0, 4.0)
+        _replace_bar_with_empty_rest(ac_doc, 0, 1, 4.0)
+        ac_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        # Over-body acoustic `G:16 + B:19` (`71 + 78`) when `B:12 + e:14` fits at 14th-fret neck joint
+                        BarFillBeat(2.0, (BarFillNote(71, 3, 16), BarFillNote(78, 4, 19))),
+                        BarFillBeat(2.0, (BarFillNote(71, 3, 16), BarFillNote(76, 4, 17))),
+                    ),
+                ),
+                BarFill(
+                    bar_index=1,
+                    beats=(
+                        # Muddy over-heel acoustic wound `A:14` (`MIDI 59`) when `D:9` / `G:4` / `B:0` exist
+                        BarFillBeat(2.0, (BarFillNote(59, 1, 14),)),
+                        BarFillBeat(2.0, (BarFillNote(55, 3, 0),)),
+                    ),
+                ),
+            ],
+            track_idx=0,
+        )
+        rep_ac_before, _ = assert_analyzer_backs_optimizer(ac_doc, 0, [0, 1])
+        assert len(rep_ac_before.high_wound_chords) >= 2
+        ac_b0 = [n for n in ac_doc.get_track_notes(0) if n.bar_index == 0]
+        ac_b1 = [n for n in ac_doc.get_track_notes(0) if n.bar_index == 1]
+        assert max(n.fret for n in ac_b0) <= 14
+        assert ac_b1[0].string_idx >= 2 and ac_b1[0].fret <= 9
+
+    def test_funk_rock_percussive_dampers_caged_chords_and_repeat_windows(self, tmp_path: Path) -> None:
+        """Verify symmetric funk-rock ergonomics (`Can't Stop` regressions):
+        - Outer funk-rake `x` dampers (`x-7-x-7-x-x`, `8-x-x-7-x-x`) are clean while uncovered inner-gap
+          dampers (`s1:f7 + s3:f9 + s4:x`) still flag `misplaced_muted_damper`;
+        - `funk_strum_open_string` flags open treble strings (`s5:f0`) inside `>= 2`-mute funk rakes and
+          relocates to fretted boxes (`G:9` / `B:5`) via `assert_analyzer_backs_optimizer`;
+        - `is_open_high_e_bend_drone` preserves upper-neck `B:15b + e:0` scream bends while `nut_bend`
+          rejects unplayable skipped-string upper-string oblique bends (`G:9 + e:10b`);
+        - `is_compact_shell_voicing` (`8-x-x-7`), `is_contiguous_upper_f_shape_chord` (`x-14-14-12-12-x`),
+          and `is_movable_caged_inner_chord` (`x-15-14-12-13-x`, `x-9-9-7-10-x`, `8-x-10-9-8-7` `Cmaj7`);
+        - `discover_moises_stems` ignores bare `- 48kHz.wav` full-mix files, and `load_bar_windows`
+          deduplicates `<Repeat>` occurrences 1-to-1 onto written `MasterBar` indices.
+        """
+        from lxml import etree
+        from ai_tab_refiner.ears import load_bar_windows
+        from ai_tab_refiner.fretboard import (
+            analyze_track_ergonomics,
+            assert_analyzer_backs_optimizer,
+            enumerate_beat_voicings,
+            is_compact_shell_voicing,
+            is_contiguous_upper_f_shape_chord,
+            is_movable_caged_inner_chord,
+            is_open_high_e_bend_drone,
+        )
+        from ai_tab_refiner.gp_io import BarFill, BarFillBeat, BarFillNote, BendInsertion, NoteRecord
+        from ai_tab_refiner.merge import _replace_bar_with_empty_rest
+        from ai_tab_refiner.stems import discover_moises_stems
+
+        # 1. `discover_moises_stems` excludes bare `- 48kHz.wav` full-mix & metronome files
+        stems_d = tmp_path / "moises_funk"
+        stems_d.mkdir()
+        sr = 8000
+        dummy_pcm = np.zeros((200, 2), dtype="float32")
+        for fn in (
+            "Can't Stop - 8DyziWtkfBw - 48kHz.wav",
+            "Can_t Stop - 8DyziWtkfBw - 48kHz-Guitars-E minor-92bpm-440hz.wav",
+            "Can_t Stop - 8DyziWtkfBw - 48kHz-Bass-E minor-92bpm-440hz.wav",
+            "Can_t Stop - 8DyziWtkfBw - 48kHz-Drums-E minor-92bpm-440hz.wav",
+            "Can_t Stop - 8DyziWtkfBw - 48kHz-Vocals-E minor-92bpm-440hz.wav",
+            "Can_t Stop - 8DyziWtkfBw - 48kHz-Other-E minor-92bpm-440hz.wav",
+            "Can_t Stop - Click Track.wav",
+        ):
+            sf.write(str(stems_d / fn), dummy_pcm, sr)
+        part_files, drums_f, already_mixed = discover_moises_stems(stems_d)
+        assert set(part_files.keys()) == {"guitar", "bass"}
+        assert drums_f is not None and "Drums" in drums_f.name
+        assert already_mixed is False
+
+        # 2. `load_bar_windows` collapses 1-bar `<Repeat>` self-loops to final pass & deduplicates section repeats
+        sync_p = tmp_path / "repeat_sync.json"
+        sync_p.write_text(
+            json.dumps(
+                {
+                    "bars": [
+                        {"bar_index": 0, "occurrence": 0, "start_sec": 1.0, "end_sec": 3.0},
+                        {"bar_index": 0, "occurrence": 1, "start_sec": 3.0, "end_sec": 5.0},
+                        {"bar_index": 0, "occurrence": 2, "start_sec": 5.0, "end_sec": 7.0},
+                        {"bar_index": 1, "occurrence": 0, "start_sec": 7.0, "end_sec": 9.0},
+                        {"bar_index": 2, "occurrence": 0, "start_sec": 9.0, "end_sec": 11.0},
+                        {"bar_index": 1, "occurrence": 1, "start_sec": 11.0, "end_sec": 13.0},
+                        {"bar_index": 2, "occurrence": 1, "start_sec": 13.0, "end_sec": 15.0},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        wins = load_bar_windows(sync_p, num_bars=3)
+        assert [(w.bar_index, w.start_sec, w.end_sec) for w in wins] == [
+            (0, 5.0, 7.0),
+            (1, 7.0, 9.0),
+            (2, 9.0, 11.0),
+        ]
+
+        # 3. C-AGED / thumb-over / `8-x-x-7` shell / `B:15b + e:0` predicates & compact muted candidate collapse
+        c9_shell_notes = [
+            NoteRecord((0, 0, 0, 0), 1, 1, 1, 1, 0, 0, 0, 0, 0, 8, 48),
+            NoteRecord((0, 0, 0, 1), 2, 1, 1, 1, 0, 0, 0, 1, 3, 7, 62),
+        ]
+        assert is_compact_shell_voicing(((0, 8), (3, 7)), c9_shell_notes) is True
+        assert is_contiguous_upper_f_shape_chord([(1, 14), (2, 14), (3, 12), (4, 12)], 12, 2) is True
+        assert is_contiguous_upper_f_shape_chord([(0, 13), (1, 12), (2, 10), (3, 10)], 10, 3) is False
+        assert is_movable_caged_inner_chord([(1, 15), (2, 14), (3, 12), (4, 13)], 12, 3) is True
+        assert is_movable_caged_inner_chord([(1, 9), (2, 9), (3, 7), (4, 10)], 7, 3) is True
+        assert is_movable_caged_inner_chord([(0, 8), (2, 10), (3, 9), (4, 8), (5, 7)], 7, 3) is True
+        assert is_movable_caged_inner_chord([(0, 13), (1, 12), (2, 10), (3, 10)], 10, 3) is False
+        b15_e0_notes = [
+            NoteRecord((0, 0, 0, 0), 3, 1, 1, 1, 0, 0, 0, 0, 4, 15, 74, has_bend=True, bend_semitones=2.0),
+            NoteRecord((0, 0, 0, 1), 4, 1, 1, 1, 0, 0, 0, 1, 5, 0, 64, has_bend=False),
+        ]
+        assert is_open_high_e_bend_drone(((4, 15), (5, 0)), b15_e0_notes) is True
+        funk_6_notes = [
+            NoteRecord((0, 0, 0, 0), 10, 1, 1, 1, 0, 0, 0, 0, 0, 0, 40, muted=True),
+            NoteRecord((0, 0, 0, 1), 11, 1, 1, 1, 0, 0, 0, 1, 1, 7, 52, muted=False),
+            NoteRecord((0, 0, 0, 2), 12, 1, 1, 1, 0, 0, 0, 2, 2, 0, 50, muted=True),
+            NoteRecord((0, 0, 0, 3), 13, 1, 1, 1, 0, 0, 0, 3, 3, 0, 55, muted=True),
+            NoteRecord((0, 0, 0, 4), 14, 1, 1, 1, 0, 0, 0, 4, 4, 0, 59, muted=True),
+            NoteRecord((0, 0, 0, 5), 15, 1, 1, 1, 0, 0, 0, 5, 5, 0, 64, muted=True),
+        ]
+        funk_voicings, used_fb = enumerate_beat_voicings(funk_6_notes, [40, 45, 50, 55, 59, 64])
+        assert used_fb is False
+        assert len(funk_voicings) <= 5  # Collapsed from 120+ redundant muted permutations
+
+        # 4. Symmetric `funk_strum_open_string` (Bar 0), valid outer funk dampers (Bar 1 clean),
+        #    and awkward upper-string skipped oblique bend `G:9 + e:10b -> B:15b + e:0` (Bar 2)
+        fk_doc = GPDocument.load(WORKSPACE_GP)
+        for bi_fk in (0, 1, 2, 3, 4):
+            _replace_bar_with_empty_rest(fk_doc, 0, bi_fk, 4.0)
+        fk_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        # Open high-e (`s5:f0=64`) inside a 5-mute funk rake -> `funk_strum_open_string`
+                        BarFillBeat(
+                            2.0,
+                            (
+                                BarFillNote(40, 0, 0),
+                                BarFillNote(45, 1, 0),
+                                BarFillNote(50, 2, 0),
+                                BarFillNote(55, 3, 0),
+                                BarFillNote(64, 4, 5),
+                                BarFillNote(64, 5, 0),
+                            ),
+                        ),
+                        BarFillBeat(2.0, (BarFillNote(52, 1, 7), BarFillNote(62, 3, 7))),
+                    ),
+                ),
+                BarFill(
+                    bar_index=1,
+                    beats=(
+                        # Clean Frusciante `x-7-x-7-x-x` dyad with 4 outer+inner `x` dampers (`0` issues before/after)
+                        BarFillBeat(
+                            4.0,
+                            (
+                                BarFillNote(40, 0, 0),
+                                BarFillNote(52, 1, 7),
+                                BarFillNote(50, 2, 0),
+                                BarFillNote(62, 3, 7),
+                                BarFillNote(59, 4, 0),
+                                BarFillNote(64, 5, 0),
+                            ),
+                        ),
+                    ),
+                ),
+                BarFill(
+                    bar_index=2,
+                    beats=(
+                        # Unplayable skipped-string upper bend `G:9 (64) + e:10b (74+2)` -> `B:15b + e:0`
+                        BarFillBeat(2.0, (BarFillNote(64, 3, 9), BarFillNote(74, 5, 10))),
+                        BarFillBeat(2.0, (BarFillNote(74, 4, 15),)),
+                    ),
+                ),
+            ],
+            track_idx=0,
+        )
+
+        def _enable_muted_xml(doc_m: GPDocument, note_id: int) -> None:
+            nel = doc_m._notes_by_id[note_id]
+            props = nel.find("Properties")
+            p = etree.SubElement(props, "Property", name="Muted")
+            etree.SubElement(p, "Enable")
+
+        for n_rec in fk_doc.get_track_notes(0):
+            if n_rec.bar_index == 0 and n_rec.beat_index_in_voice == 0 and n_rec.string_idx != 5:
+                _enable_muted_xml(fk_doc, n_rec.note_id)
+            elif n_rec.bar_index == 1 and n_rec.string_idx not in (1, 3):
+                _enable_muted_xml(fk_doc, n_rec.note_id)
+        fk_doc.invalidate_cache()
+        b2_bend_note = next(
+            n for n in fk_doc.get_track_notes(0) if n.bar_index == 2 and n.beat_index_in_voice == 0 and n.midi == 74
+        )
+        fk_doc.apply_bend_insertions(
+            [BendInsertion(occurrence_key=b2_bend_note.occurrence_key, bend_semitones=2.0)],
+            track_idx=0,
+        )
+
+        pre_chk = analyze_track_ergonomics(fk_doc, 0)
+        assert pre_chk.issues_for_bar(1) == []  # Clean `x-7-x-7-x-x` outer funk dampers
+        rep_fk_before, _ = assert_analyzer_backs_optimizer(fk_doc, 0, [0, 2])
+        assert any(iss.category == "funk_strum_open_string" for iss in rep_fk_before.open_high_clashes)
+        assert any("upper-string oblique bend" in iss.detail for iss in rep_fk_before.nut_bends)
+
+        b0_pitched = [
+            n
+            for n in fk_doc.get_track_notes(0)
+            if n.bar_index == 0 and n.beat_index_in_voice == 0 and not n.muted
+        ]
+        assert len(b0_pitched) == 1 and b0_pitched[0].fret > 0
+        b2_opt = sorted(
+            (n.string_idx, n.fret)
+            for n in fk_doc.get_track_notes(0)
+            if n.bar_index == 2 and n.beat_index_in_voice == 0
+        )
+        assert b2_opt == [(4, 15), (5, 0)]
+
+        # 5. Symmetric `unison_position_drift` on mixed `1-pitched + 5-muted` funk-rake bars
+        #    (including a 2-note dyad accent `x-7-x-7-x-x`), backed per-bar by `assert_analyzer_backs_optimizer`:
+        #    E4 (`MIDI 64`) split across `B:5` (`s4:f5`) and `G:9` (`s3:f9`) consolidates into single `5..7` box `B:5`
+        #    while respecting strict `n.midi` invariance on all muted `x` notes.
+        fk_drift_doc = GPDocument.load(WORKSPACE_GP)
+        _replace_bar_with_empty_rest(fk_drift_doc, 0, 0, 4.0)
+        _replace_bar_with_empty_rest(fk_drift_doc, 0, 1, 4.0)
+        fk_drift_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        # Beat 0: `B:5` (`64`) + 5 `x` dampers (drifted 5th-fret E4)
+                        BarFillBeat(
+                            1.0,
+                            (
+                                BarFillNote(40, 0, 0),
+                                BarFillNote(45, 1, 0),
+                                BarFillNote(50, 2, 0),
+                                BarFillNote(55, 3, 0),
+                                BarFillNote(64, 4, 5),
+                                BarFillNote(64, 5, 0),
+                            ),
+                        ),
+                        # Beat 1: `A:7 + G:7` (`52 + 62`) + 4 `x` dampers (dyad accent in 7th-fret box)
+                        BarFillBeat(
+                            1.0,
+                            (
+                                BarFillNote(40, 0, 0),
+                                BarFillNote(52, 1, 7),
+                                BarFillNote(50, 2, 0),
+                                BarFillNote(62, 3, 7),
+                                BarFillNote(59, 4, 0),
+                                BarFillNote(64, 5, 0),
+                            ),
+                        ),
+                        # Beat 2: `G:9` (`64`) + 5 `x` dampers
+                        BarFillBeat(
+                            1.0,
+                            (
+                                BarFillNote(40, 0, 0),
+                                BarFillNote(45, 1, 0),
+                                BarFillNote(50, 2, 0),
+                                BarFillNote(64, 3, 9),
+                                BarFillNote(59, 4, 0),
+                                BarFillNote(64, 5, 0),
+                            ),
+                        ),
+                        # Beat 3: `A:7` (`52`) + 5 `x` dampers
+                        BarFillBeat(
+                            1.0,
+                            (
+                                BarFillNote(40, 0, 0),
+                                BarFillNote(52, 1, 7),
+                                BarFillNote(50, 2, 0),
+                                BarFillNote(55, 3, 0),
+                                BarFillNote(59, 4, 0),
+                                BarFillNote(64, 5, 0),
+                            ),
+                        ),
+                    ),
+                ),
+                BarFill(
+                    bar_index=1,
+                    beats=(
+                        # Neighboring 7th-fret `C9` funk shell `8-x-x-7` anchors phrase at fret 7..8
+                        BarFillBeat(4.0, (BarFillNote(48, 0, 8), BarFillNote(62, 3, 7))),
+                    ),
+                ),
+            ],
+            track_idx=0,
+        )
+        for n_rec in fk_drift_doc.get_track_notes(0):
+            if n_rec.bar_index != 0:
+                continue
+            bt_i = n_rec.beat_index_in_voice
+            keep_pitched = (
+                (bt_i == 0 and n_rec.string_idx == 4)
+                or (bt_i == 1 and n_rec.string_idx in (1, 3))
+                or (bt_i == 2 and n_rec.string_idx == 3)
+                or (bt_i == 3 and n_rec.string_idx == 1)
+            )
+            if not keep_pitched:
+                _enable_muted_xml(fk_drift_doc, n_rec.note_id)
+        fk_drift_doc.invalidate_cache()
+
+        rep_drift_before, _ = assert_analyzer_backs_optimizer(fk_drift_doc, 0, [0])
+        assert any("MIDI 64 relocated across" in iss.detail for iss in rep_drift_before.unison_position_drifts)
+        b0_e4_positions = {
+            (n.string_idx, n.fret)
+            for n in fk_drift_doc.get_track_notes(0)
+            if n.bar_index == 0 and not n.muted and n.midi == 64
+        }
+        assert b0_e4_positions == {(4, 5)}
+
+    @pytest.mark.skipif(not WORKSPACE_GP.exists(), reason="Real workspace .gp fixture not present")
+    def test_nwobhm_gallop_open_slides_trill_bounce_and_twin_lead_guards(self) -> None:
+        import math
+        import numpy as np
+        from lxml import etree
+        from ai_tab_refiner.cli import _resolve_part_track_indices
+        from ai_tab_refiner.ears import BarWindow
+        from ai_tab_refiner.fretboard import (
+            analyze_track_ergonomics,
+            assert_analyzer_backs_optimizer,
+            optimize_tracks,
+        )
+        from ai_tab_refiner.gp_io import BarFill, BarFillBeat, BarFillNote, BendInsertion, TrackInfo
+        from ai_tab_refiner.merge import _replace_bar_with_empty_rest
+        from ai_tab_refiner.refine import RefineConfig, propose_refinements
+
+        def _set_note_xml_attrs(
+            d: GPDocument,
+            note_id: int,
+            *,
+            slide_flags: int | None = None,
+            hopo_origin: bool = False,
+            hopo_dest: bool = False,
+            palm_muted: bool = False,
+        ) -> None:
+            nel = d._notes_by_id[note_id]
+            props = nel.find("Properties")
+            assert props is not None
+            if slide_flags is not None:
+                p_sl = etree.SubElement(props, "Property", name="Slide")
+                fl_el = etree.SubElement(p_sl, "Flags")
+                fl_el.text = str(slide_flags)
+            if hopo_origin:
+                p_ho = etree.SubElement(props, "Property", name="HopoOrigin")
+                etree.SubElement(p_ho, "Enable")
+            if hopo_dest:
+                p_hd = etree.SubElement(props, "Property", name="HopoDestination")
+                etree.SubElement(p_hd, "Enable")
+            if palm_muted:
+                p_pm = etree.SubElement(props, "Property", name="PalmMuted")
+                etree.SubElement(p_pm, "Enable")
+
+        # 1. Symmetric analyzer/optimizer checks across 5 NWOBHM / gallop / solo bars:
+        #    Bar 0: Unconnected exit slide (`flags=8`) on open string `s1:f0` (`MIDI 45`) -> fretted `s0:f5`
+        #    Bar 1: Gapped 3-note `1-5-8` `E5` power chord `x-x-2-x-0-0` (`s2:f2+s4:f0+s5:f0`, `flags=4`) -> contiguous fretted chord
+        #    Bar 2: Open-trill position bounce `e:0h2p0h2p0 -> e:5h7p5` (`8` 0-rest legato notes) -> stationary 2-string fretted box
+        #    Bar 3: Sandwiched open+fretted unison drift `D:5 -> D:4 -> G:0 -> D:4 -> D:5` (`MIDI 55`) -> single consistent `D:5`
+        #    Bar 4: 4-dyad palm-muted power-chord gallop jumping mid-bar `A5(5-7) -> A5(x-0-2)` -> locked single grip
+        nw_doc = GPDocument.load(WORKSPACE_GP)
+        for bi in range(7):
+            _replace_bar_with_empty_rest(nw_doc, 0, bi, 4.0)
+        nw_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        BarFillBeat(2.0, (BarFillNote(45, 1, 0),)),
+                        BarFillBeat(2.0, (BarFillNote(45, 0, 5),)),
+                    ),
+                ),
+                BarFill(
+                    bar_index=1,
+                    beats=(
+                        BarFillBeat(
+                            4.0,
+                            (
+                                BarFillNote(52, 2, 2),
+                                BarFillNote(59, 4, 0),
+                                BarFillNote(64, 5, 0),
+                            ),
+                        ),
+                    ),
+                ),
+                BarFill(
+                    bar_index=2,
+                    beats=(
+                        BarFillBeat(0.5, (BarFillNote(64, 5, 0),)),
+                        BarFillBeat(0.5, (BarFillNote(66, 5, 2),)),
+                        BarFillBeat(0.5, (BarFillNote(64, 5, 0),)),
+                        BarFillBeat(0.5, (BarFillNote(69, 5, 5),)),
+                        BarFillBeat(0.5, (BarFillNote(71, 5, 7),)),
+                        BarFillBeat(0.5, (BarFillNote(69, 5, 5),)),
+                        BarFillBeat(0.5, (BarFillNote(64, 5, 0),)),
+                        BarFillBeat(0.5, (BarFillNote(66, 5, 2),)),
+                    ),
+                ),
+                BarFill(
+                    bar_index=3,
+                    beats=(
+                        BarFillBeat(0.5, (BarFillNote(59, 3, 4),)),
+                        BarFillBeat(0.5, (BarFillNote(55, 2, 5),)),
+                        BarFillBeat(1.0, (BarFillNote(54, 2, 4),)),
+                        BarFillBeat(1.0, (BarFillNote(55, 3, 0),)),
+                        BarFillBeat(0.5, (BarFillNote(54, 2, 4),)),
+                        BarFillBeat(0.5, (BarFillNote(55, 2, 5),)),
+                    ),
+                ),
+                BarFill(
+                    bar_index=4,
+                    beats=(
+                        BarFillBeat(0.5, (BarFillNote(45, 0, 5), BarFillNote(52, 1, 7))),
+                        BarFillBeat(0.25, (BarFillNote(45, 0, 5),)),
+                        BarFillBeat(0.25, (BarFillNote(45, 0, 5),)),
+                        BarFillBeat(0.5, (BarFillNote(45, 0, 5), BarFillNote(52, 1, 7))),
+                        BarFillBeat(0.25, (BarFillNote(45, 0, 5),)),
+                        BarFillBeat(0.25, (BarFillNote(45, 0, 5),)),
+                        BarFillBeat(0.5, (BarFillNote(45, 1, 0), BarFillNote(52, 2, 2))),
+                        BarFillBeat(0.25, (BarFillNote(45, 1, 0),)),
+                        BarFillBeat(0.25, (BarFillNote(45, 1, 0),)),
+                        BarFillBeat(0.5, (BarFillNote(45, 1, 0), BarFillNote(52, 2, 2))),
+                        BarFillBeat(0.5, (BarFillNote(45, 1, 0),)),
+                    ),
+                ),
+                # Bar 5: Held bent unison hopping `e:10b(2) -> B:15b(2) + e:12`
+                BarFill(
+                    bar_index=5,
+                    beats=(
+                        BarFillBeat(2.0, (BarFillNote(74, 5, 10),)),
+                        BarFillBeat(2.0, (BarFillNote(74, 4, 15), BarFillNote(76, 5, 12))),
+                    ),
+                ),
+            ],
+            track_idx=0,
+        )
+        for n_rec in nw_doc.get_track_notes(0):
+            if n_rec.bar_index == 0 and n_rec.beat_index_in_voice == 0:
+                _set_note_xml_attrs(nw_doc, n_rec.note_id, slide_flags=8)
+            elif n_rec.bar_index == 1:
+                _set_note_xml_attrs(nw_doc, n_rec.note_id, slide_flags=4)
+            elif n_rec.bar_index == 2:
+                bi_v = n_rec.beat_index_in_voice
+                _set_note_xml_attrs(
+                    nw_doc,
+                    n_rec.note_id,
+                    hopo_origin=bi_v in (0, 1, 3, 4, 6),
+                    hopo_dest=bi_v in (1, 2, 4, 5, 7),
+                )
+            elif n_rec.bar_index == 4:
+                _set_note_xml_attrs(nw_doc, n_rec.note_id, palm_muted=True)
+        nw_doc.invalidate_cache()
+        b5_bends = [
+            BendInsertion(occurrence_key=n_rec.occurrence_key, bend_semitones=2.0)
+            for n_rec in nw_doc.get_track_notes(0)
+            if n_rec.bar_index == 5 and n_rec.midi == 74
+        ]
+        nw_doc.apply_bend_insertions(b5_bends, track_idx=0)
+
+        rep_nw_before, _ = assert_analyzer_backs_optimizer(nw_doc, 0, [0, 1, 2, 3, 4, 5])
+        assert any(iss.category == "open_string_slide" for iss in rep_nw_before.broken_legato_transitions)
+        assert any(iss.category == "split_block_chord" for iss in rep_nw_before.split_block_chords)
+        assert any(iss.category == "unison_string_hop" for iss in rep_nw_before.unison_position_drifts)
+
+        b0_first = next(n for n in nw_doc.get_track_notes(0) if n.bar_index == 0 and n.beat_index_in_voice == 0)
+        assert (b0_first.string_idx, b0_first.fret) == (0, 5)
+        b1_frets = [n.fret for n in nw_doc.get_track_notes(0) if n.bar_index == 1]
+        assert all(f > 0 for f in b1_frets)
+        b2_notes = [n for n in nw_doc.get_track_notes(0) if n.bar_index == 2]
+        assert all(n.fret > 0 for n in b2_notes) and len({n.string_idx for n in b2_notes}) == 2
+        b3_g3 = {(n.string_idx, n.fret) for n in nw_doc.get_track_notes(0) if n.bar_index == 3 and n.midi == 55}
+        assert len(b3_g3) == 1
+        b4_a2 = {(n.string_idx, n.fret) for n in nw_doc.get_track_notes(0) if n.bar_index == 4 and n.midi == 45}
+        b4_e3 = {(n.string_idx, n.fret) for n in nw_doc.get_track_notes(0) if n.bar_index == 4 and n.midi == 52}
+        assert len(b4_a2) == 1 and len(b4_e3) == 1
+        b5_d5 = {(n.string_idx, n.fret) for n in nw_doc.get_track_notes(0) if n.bar_index == 5 and n.midi == 74}
+        assert b5_d5 == {(4, 15)}
+
+        # 2. Chained 3-beat descending slide dive `B:15\ -> B:5\ -> B:0` (`74 -> 64 -> 59`)
+        #    passes cleanly (`0` defects before & after) without inducing a cross-string `broken_legato`.
+        dive_doc = GPDocument.load(WORKSPACE_GP)
+        _replace_bar_with_empty_rest(dive_doc, 0, 0, 4.0)
+        dive_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        BarFillBeat(1.5, (BarFillNote(74, 4, 15),)),
+                        BarFillBeat(0.5, (BarFillNote(64, 4, 5),)),
+                        BarFillBeat(1.0, (BarFillNote(59, 4, 0),)),
+                        BarFillBeat(1.0, (BarFillNote(76, 5, 12),)),
+                    ),
+                )
+            ],
+            track_idx=0,
+        )
+        for n_rec in dive_doc.get_track_notes(0):
+            if n_rec.bar_index == 0 and n_rec.beat_index_in_voice == 0:
+                _set_note_xml_attrs(dive_doc, n_rec.note_id, slide_flags=2)
+            elif n_rec.bar_index == 0 and n_rec.beat_index_in_voice == 1:
+                _set_note_xml_attrs(dive_doc, n_rec.note_id, slide_flags=1)
+        dive_doc.invalidate_cache()
+        assert analyze_track_ergonomics(dive_doc, 0).issues_for_bar(0) == []
+        optimize_tracks(dive_doc, [0], apply=True)
+        assert analyze_track_ergonomics(dive_doc, 0).issues_for_bar(0) == []
+        dive_strings = [
+            n.string_idx
+            for n in dive_doc.get_track_notes(0)
+            if n.bar_index == 0 and n.beat_index_in_voice in (0, 1, 2)
+        ]
+        assert len(set(dive_strings)) == 1
+
+        # 3. Bass same-string `0 -> >=7 -> 0` open ping-pong (`G:0 -> G:7 -> G:0`) consolidates to `D:5 -> G:7 -> D:5`
+        bass_t = next(t.track_index for t in dive_doc.list_tracks() if t.is_fretted and len(t.tuning) == 4)
+        _replace_bar_with_empty_rest(dive_doc, bass_t, 0, 4.0)
+        dive_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        BarFillBeat(0.5, (BarFillNote(41, 2, 3),)),
+                        BarFillBeat(0.5, (BarFillNote(48, 3, 5),)),
+                        BarFillBeat(1.0, (BarFillNote(43, 3, 0),)),
+                        BarFillBeat(1.0, (BarFillNote(50, 3, 7),)),
+                        BarFillBeat(1.0, (BarFillNote(43, 3, 0),)),
+                    ),
+                )
+            ],
+            track_idx=bass_t,
+        )
+        assert_analyzer_backs_optimizer(dive_doc, bass_t, [0])
+        bass_b0 = [(n.string_idx, n.fret) for n in dive_doc.get_track_notes(bass_t) if n.bar_index == 0]
+        assert bass_b0[2:] == [(2, 5), (3, 7), (2, 5)]
+
+        # 4. Twin-lead harmony guard in `refine.py` (`Pass C: bend_insertion`) + `_resolve_part_track_indices`
+        sr = 22050
+        n_on = int(0.28 * sr)
+        m_lo = np.concatenate([np.full(n_on, 55.0), np.linspace(55.0, 57.0, int(0.12 * sr)), np.full(sr - n_on - int(0.12 * sr), 57.0)])
+        m_hi = np.concatenate([np.full(n_on, 74.0), np.linspace(74.0, 76.0, int(0.12 * sr)), np.full(sr - n_on - int(0.12 * sr), 76.0)])
+        phase_lo = np.cumsum(2.0 * math.pi * (440.0 * (2.0 ** ((m_lo - 69.0) / 12.0))) / sr)
+        phase_hi = np.cumsum(2.0 * math.pi * (440.0 * (2.0 ** ((m_hi - 69.0) / 12.0))) / sr)
+        y_synth = np.concatenate([0.5 * np.sin(phase_lo), 0.5 * np.sin(phase_hi)]).astype(np.float32)
+
+        twin_doc = GPDocument.load(WORKSPACE_GP)
+        _replace_bar_with_empty_rest(twin_doc, 0, 0, 4.0)
+        _replace_bar_with_empty_rest(twin_doc, 1, 0, 4.0)
+        # T0 plays G3 (55) on beats 0..2 (underneath T1's E4=64 twin-lead harmony), then D5 (74) solo on beats 2..4
+        twin_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        BarFillBeat(2.0, (BarFillNote(55, 1, 10),)),
+                        BarFillBeat(2.0, (BarFillNote(74, 4, 15),)),
+                    ),
+                )
+            ],
+            track_idx=0,
+        )
+        # T1 plays E4 (64) twin-lead harmony during beats 0..2, and low E2 (40) power root during beats 2..4
+        twin_doc.apply_bar_fills(
+            [
+                BarFill(
+                    bar_index=0,
+                    beats=(
+                        BarFillBeat(2.0, (BarFillNote(64, 3, 9),)),
+                        BarFillBeat(2.0, (BarFillNote(40, 0, 0),)),
+                    ),
+                )
+            ],
+            track_idx=1,
+        )
+        res_twin = propose_refinements(
+            twin_doc,
+            target_track=0,
+            context_tracks=[0, 1],
+            bar_windows=[BarWindow(bar_index=0, start_sec=0.0, end_sec=2.0)],
+            audio_notes=[],
+            audio_mono=y_synth,
+            sample_rate=sr,
+            config=RefineConfig(
+                enable_pitch_correction=False,
+                enable_ghost_deletion=False,
+                enable_bend_insertion=True,
+                enable_bar_fills=False,
+            ),
+        )
+        # Suppresses false bend on G3 underneath T1's E4 harmony, while keeping genuine upper-register D5->E5 solo bend!
+        assert len(res_twin.bend_insertions) == 1
+        assert res_twin.bend_insertions[0].occurrence_key == (0, 0, 1, 0)
+
+        def _mk_tr(idx: int, name: str, itype: str, tuning: list[int], notes: int) -> TrackInfo:
+            return TrackInfo(
+                track_index=idx,
+                track_id=idx + 1,
+                name=name,
+                short_name=name[:8],
+                instrument_type=itype,
+                instrument_name=itype,
+                tuning=tuning,
+                capo=0,
+                fret_count=22,
+                is_percussion=False,
+                note_count=notes,
+                unique_note_count=max(1, notes // 10),
+            )
+
+        mock_tracks = [
+            _mk_tr(0, "Vocals", "saxophone", [40, 45, 50, 55, 59, 64], 300),
+            _mk_tr(1, "Adrian Smith | Lead Guitar", "electricGuitar", [40, 45, 50, 55, 59, 64], 1547),
+            _mk_tr(2, "Dave Murray | Lead Guitar", "electricGuitar", [40, 45, 50, 55, 59, 64], 1594),
+            _mk_tr(3, "Adrian Smith | Harmony Guitar", "electricGuitar", [40, 45, 50, 55, 59, 64], 17),
+            _mk_tr(4, "Adrian Smith | Rhythm Guitar", "electricGuitar", [40, 45, 50, 55, 59, 64], 456),
+            _mk_tr(5, "Steve Harris | Bass", "electricBass", [28, 33, 38, 43], 1626),
+        ]
+        resolved_trooper = _resolve_part_track_indices(mock_tracks)
+        assert resolved_trooper == {"lead": 1, "rhythm": 2, "bass": 5}
+
+
+
+
+
 
 
 

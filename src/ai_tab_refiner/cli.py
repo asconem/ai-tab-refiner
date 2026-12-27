@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence
 import zipfile
 
 from rich.console import Console
@@ -56,6 +56,7 @@ from ai_tab_refiner.refine import (
 )
 from ai_tab_refiner.report import format_timestamp, write_html_report, write_markdown_report
 from ai_tab_refiner.stems import (
+    _classify_part_name,
     cleanup_moises_stems_dir,
     cleanup_workspace,
     prep_moises_stems,
@@ -896,6 +897,83 @@ def _discover_stem_wav_assets(
     return solo_wav_by_part, anchored_wav_by_part, youtube_mp4_by_part
 
 
+def _resolve_part_track_indices(tracks: Sequence[Any]) -> dict[str, Optional[int]]:
+    """Map `'lead'`, `'rhythm'`, and `'bass'` to fretted track indices across AI and human tabs.
+
+    Handles both standard Songsterr AI track order (`Lead`, `Rhythm`, `Bass`) and human-named
+    scores where `Rhythm` / `Capo` precedes `Guitar Solo` / `Lead` (e.g. `Keith Richards - Guitar (Capo 2)`
+    before `Mick Taylor - Guitar Solo`).
+    """
+    bass_idx: Optional[int] = None
+    for t in tracks:
+        if not t.is_fretted:
+            continue
+        nl, il = t.name.lower(), t.instrument_type.lower()
+        if "bass" in nl or "bass" in il or (bool(t.tuning) and len(t.tuning) <= 5 and min(t.tuning) < 36):
+            bass_idx = t.track_index
+            break
+
+    guitars = [
+        t
+        for t in tracks
+        if t.is_fretted and t.track_index != bass_idx and "bass" not in t.instrument_type.lower()
+    ]
+    if not guitars:
+        return {"lead": None, "rhythm": None, "bass": bass_idx}
+    if len(guitars) == 1:
+        return {"lead": guitars[0].track_index, "rhythm": None, "bass": bass_idx}
+
+    def _is_lead_label(tr: Any) -> bool:
+        nl = tr.name.lower()
+        return ("lead" in nl or "solo" in nl) and "rhythm" not in nl
+
+    all_acoustic = all(
+        "acoustic" in tr.name.lower()
+        or "steelguitar" in tr.instrument_type.lower()
+        or "nylonguitar" in tr.instrument_type.lower()
+        for tr in guitars
+    )
+
+    def _is_rhythm_label(tr: Any) -> bool:
+        nl = tr.name.lower()
+        if _is_lead_label(tr):
+            return False
+        return (
+            "rhythm" in nl
+            or "rhy" in nl
+            or "capo" in nl
+            or (tr.capo > 0 and any(g.capo == 0 for g in guitars))
+            or ("acoustic" in nl and not all_acoustic)
+        )
+
+    lead_cands = [tr for tr in guitars if _is_lead_label(tr)]
+    rhy_cands = [tr for tr in guitars if _is_rhythm_label(tr)]
+    lead_tr = lead_cands[0] if lead_cands else None
+    rhy_tr = next(
+        (tr for tr in rhy_cands if lead_tr is None or tr.track_index != lead_tr.track_index),
+        None,
+    )
+    # Twin-lead dual-guitar scores (e.g. Iron Maiden: Adrian Smith Lead + Dave Murray Lead + minor Rhythm solo overdub):
+    # if two full-song Lead tracks each carry >= 2.5x the notes of a minor Rhythm overdub track, pair the two co-leads.
+    if (
+        lead_tr is not None
+        and len(lead_cands) >= 2
+        and rhy_tr is not None
+        and min(lead_cands[0].note_count, lead_cands[1].note_count) >= max(250, int(2.5 * rhy_tr.note_count))
+    ):
+        rhy_tr = lead_cands[1]
+    if lead_tr is None:
+        lead_tr = next(tr for tr in guitars if rhy_tr is None or tr.track_index != rhy_tr.track_index)
+    if rhy_tr is None:
+        rhy_tr = next((tr for tr in guitars if tr.track_index != lead_tr.track_index), None)
+
+    return {
+        "lead": lead_tr.track_index if lead_tr is not None else None,
+        "rhythm": rhy_tr.track_index if rhy_tr is not None else None,
+        "bass": bass_idx,
+    }
+
+
 def _coalesce_split_guitars_for_single_guitar_master(
     stems_dir: Path,
     solo_wav_by_part: dict[str, Path],
@@ -1008,33 +1086,33 @@ def triage(
     work_doc = GPDocument.load(master_gp)
     tracks = work_doc.list_tracks()
 
+    resolved_parts = _resolve_part_track_indices(tracks)
+
     def find_target_track(part: str) -> Optional[int]:
-        p = part.lower()
-        for t in tracks:
-            if not t.is_fretted:
-                continue
-            nl, il = t.name.lower(), t.instrument_type.lower()
-            if p == "lead" and "lead" in nl:
-                return t.track_index
-            if p == "rhythm" and ("rhythm" in nl or "acoustic" in nl):
-                return t.track_index
-            if p == "bass" and ("bass" in nl or "bass" in il):
-                return t.track_index
-        guitars = [t.track_index for t in tracks if t.is_fretted and "bass" not in t.instrument_type.lower()]
-        if p == "lead" and len(guitars) >= 1:
-            return guitars[0]
-        if p == "rhythm" and len(guitars) >= 2:
-            return guitars[1]
-        return None
+        return resolved_parts.get(part.lower())
 
     yt_video_id: Optional[str] = extract_youtube_video_id(youtube) if youtube is not None else None
     resolved_audio = audio_file
-    if resolved_audio is None and youtube is not None:
-        resolved_audio = fetch_youtube_audio(youtube, output_dir=cache_dir / "youtube")
+    if resolved_audio is None:
+        local_mix_wav = next(
+            (
+                p
+                for p in sorted(stems_dir.iterdir())
+                if p.is_file()
+                and p.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a"}
+                and _classify_part_name(p.stem) == "mix"
+            ),
+            None,
+        )
+        if local_mix_wav is not None:
+            resolved_audio = local_mix_wav
+        elif youtube is not None:
+            resolved_audio = fetch_youtube_audio(youtube, output_dir=cache_dir / "youtube")
     align_audio = (
         resolved_audio
         or anchored_wav_by_part.get("rhythm")
         or anchored_wav_by_part.get("lead")
+        or anchored_wav_by_part.get("guitar")
         or next(iter(solo_wav_by_part.values()))
     )
 
@@ -1047,15 +1125,28 @@ def triage(
     lead_idx = find_target_track("lead")
     rhy_idx = find_target_track("rhythm")
     bass_idx = find_target_track("bass")
-    if lead_idx is not None and rhy_idx is None:
+    all_guitar_idxs = [
+        t.track_index
+        for t in tracks
+        if t.is_fretted
+        and t.note_count > 0
+        and t.track_index != bass_idx
+        and "bass" not in t.instrument_type.lower()
+        and "bass" not in t.name.lower()
+    ]
+    if lead_idx is not None and (rhy_idx is None or len(all_guitar_idxs) >= 3):
         _coalesce_split_guitars_for_single_guitar_master(stems_dir, solo_wav_by_part, anchored_wav_by_part)
     idx_by_part = {p: i for p, i in (("lead", lead_idx), ("rhythm", rhy_idx), ("bass", bass_idx)) if i is not None}
-    triage_guitars = [idx_by_part[p] for p in ("lead", "rhythm") if p in idx_by_part]
     combined_guitar_only = (
         "guitar" in solo_wav_by_part
         and "lead" not in solo_wav_by_part
         and "rhythm" not in solo_wav_by_part
-        and bool(triage_guitars)
+        and bool(all_guitar_idxs or idx_by_part)
+    )
+    triage_guitars = (
+        all_guitar_idxs
+        if (combined_guitar_only and all_guitar_idxs)
+        else [idx_by_part[p] for p in ("lead", "rhythm") if p in idx_by_part]
     )
 
     raw_reports = {}
@@ -1100,18 +1191,24 @@ def triage(
         )
 
     # 2. Per-stem solo-WAV audio refinement (using per-track context on isolated solo WAVs with -15 dB fill gate,
-    #    passing both guitar tracks as `fill_context_tracks` so quiet cross-guitar rhythm bleed isn't filled onto Lead)
+    #    passing all active guitar tracks as `fill_context_tracks` so quiet cross-guitar rhythm bleed isn't filled onto Lead)
     refine_summaries: list[str] = []
-    for part in ("bass", "lead", "rhythm"):
-        tidx = idx_by_part.get(part)
-        solo_wav = solo_wav_by_part.get(part)
-        ctx_t = [tidx] if tidx is not None else []
-        if tidx is not None and solo_wav is None and combined_guitar_only and part in ("lead", "rhythm"):
-            solo_wav = solo_wav_by_part["guitar"]
-            ctx_t = triage_guitars
-        if tidx is None or solo_wav is None:
-            continue
-        fill_ctx = triage_guitars if (part in ("lead", "rhythm") and triage_guitars) else [tidx]
+    refine_plan: list[tuple[str, int, Path, list[int], list[int]]] = []
+    if bass_idx is not None and "bass" in solo_wav_by_part:
+        refine_plan.append(("bass", bass_idx, solo_wav_by_part["bass"], [bass_idx], [bass_idx]))
+    if combined_guitar_only and "guitar" in solo_wav_by_part:
+        for g_idx in triage_guitars:
+            g_role = "lead" if g_idx == lead_idx else ("rhythm" if g_idx == rhy_idx else "guitar")
+            refine_plan.append((g_role, g_idx, solo_wav_by_part["guitar"], triage_guitars, triage_guitars))
+    else:
+        for part in ("lead", "rhythm"):
+            tidx = idx_by_part.get(part)
+            solo_wav = solo_wav_by_part.get(part)
+            if tidx is not None and solo_wav is not None:
+                fill_ctx = triage_guitars if triage_guitars else [tidx]
+                refine_plan.append((part, tidx, solo_wav, [tidx], fill_ctx))
+
+    for part, tidx, solo_wav, ctx_t, fill_ctx in refine_plan:
         ref_cfg = RefineConfig(min_fill_rms_db=-15.0)
         ref_res = refine_track_against_audio(
             work_doc,
@@ -1260,8 +1357,9 @@ def triage(
             if v.recommend_upload
             else f"[green]SKIP (0 turns)[/green] — {v.reason.split('—', 1)[-1].strip()}"
         )
+        gtr_lbl = "+".join(f"T{i}" for i in triage_guitars)
         tbl.add_row(
-            f"{v.part} (T0+T1)" if (v.part == "guitar" and len(triage_guitars) >= 2) else f"{v.part} (T{v.track_idx})",
+            f"{v.part} ({gtr_lbl})" if (v.part == "guitar" and len(triage_guitars) >= 2) else f"{v.part} (T{v.track_idx})",
             f"{v.raw_score:.3f}",
             f"{v.local_score:.3f}",
             f"{v.local_cqt:.3f} / {v.local_jaccard:.3f}",
@@ -1373,25 +1471,10 @@ def assemble(
     master_doc_preview = GPDocument.load(master_gp)
     master_tracks = master_doc_preview.list_tracks()
 
+    resolved_master_parts = _resolve_part_track_indices(master_tracks)
+
     def find_target_track(part: str) -> Optional[int]:
-        p = part.lower()
-        for t in master_tracks:
-            if not t.is_fretted:
-                continue
-            name_l = t.name.lower()
-            inst_l = t.instrument_type.lower()
-            if p == "lead" and "lead" in name_l:
-                return t.track_index
-            if p == "rhythm" and ("rhythm" in name_l or "acoustic" in name_l):
-                return t.track_index
-            if p == "bass" and ("bass" in name_l or "bass" in inst_l):
-                return t.track_index
-        guitars = [t.track_index for t in master_tracks if t.is_fretted and "bass" not in t.instrument_type.lower()]
-        if p == "lead" and len(guitars) >= 1:
-            return guitars[0]
-        if p == "rhythm" and len(guitars) >= 2:
-            return guitars[1]
-        return None
+        return resolved_master_parts.get(part.lower())
 
     default_out_dir = master_gp.parent.parent if master_gp.parent.name.lower() == "masters" else master_gp.parent
     default_suffix = "-moises-assembled" if "moises" in str(stems_dir).lower() else "-assembled"
@@ -1411,7 +1494,20 @@ def assemble(
     if not gp_files and not solo_wav_by_part:
         console.print(f"[bold red]Error:[/bold red] No stem .gp files or Moises WAVs found in {stems_dir}")
         raise typer.Exit(code=1)
-    if find_target_track("lead") is not None and find_target_track("rhythm") is None and not gp_files:
+    master_guitar_idxs = [
+        t.track_index
+        for t in master_tracks
+        if t.is_fretted
+        and t.note_count > 0
+        and t.track_index != find_target_track("bass")
+        and "bass" not in t.instrument_type.lower()
+        and "bass" not in t.name.lower()
+    ]
+    if (
+        find_target_track("lead") is not None
+        and (find_target_track("rhythm") is None or len(master_guitar_idxs) >= 3)
+        and not gp_files
+    ):
         _coalesce_split_guitars_for_single_guitar_master(stems_dir, solo_wav_by_part, anchored_wav_by_part)
 
     def _classify_gp_part(gp_path: Path) -> str:

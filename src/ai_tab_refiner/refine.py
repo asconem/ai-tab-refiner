@@ -1064,14 +1064,33 @@ def propose_refinements(
             next_start = next_neighbor_start.get(tb_idx)
             has_immediate_next = next_start is not None and (next_start - b_end) <= 0.15
             bend_end = min(b_end, next_start - 0.03) if has_immediate_next and next_start is not None else b_end
-            bend_res = _measure_waveform_bend_semitones(
-                audio_mono,
-                sample_rate,
-                b_start,
-                bend_end,
-                note.midi,
-                cfg,
-                tuning_offset_st=tuning_offset_st,
+            # On a shared/combined guitar stem (`len(ctx_tracks) > 1`, e.g. Demucs `guitar.wav`),
+            # skip monophonic YIN upward-bend detection when a simultaneous sibling guitar voice sits
+            # higher in pitch (`sm > note.midi`, pulling mixed F0 upward) or attacks a lockstep
+            # close-interval twin-lead harmony (`1..9` st: 2nds/3rds/4ths/5ths/6ths).
+            polyphonic_harmony_conflict = False
+            if len(ctx_tracks) > 1:
+                for ss, se, sm in sibling_notes_by_bar.get(beat.bar_index, []):
+                    if min(se, bend_end) - max(ss, b_start) >= 0.03:
+                        if sm > note.midi or (
+                            abs(ss - b_start) <= 0.05
+                            and abs(se - b_end) <= 0.10
+                            and 1 <= abs(note.midi - sm) <= 9
+                        ):
+                            polyphonic_harmony_conflict = True
+                            break
+            bend_res = (
+                None
+                if polyphonic_harmony_conflict
+                else _measure_waveform_bend_semitones(
+                    audio_mono,
+                    sample_rate,
+                    b_start,
+                    bend_end,
+                    note.midi,
+                    cfg,
+                    tuning_offset_st=tuning_offset_st,
+                )
             )
             if bend_res is not None:
                 q_bend, onset_m, peak_m = bend_res
